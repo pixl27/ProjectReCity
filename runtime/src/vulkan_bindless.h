@@ -146,6 +146,7 @@ public:
     bool fallbacks_ready() const { return fallbacks_ready_; }
     void record_fallback_init(VkCommandBuffer command_buffer) {
         fallbacks_ready_ = true;
+        fallback_init_pending_ = true;
         std::vector<VkImageMemoryBarrier> barriers;
         for (const auto& image : fallback_images_) {
             VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -248,6 +249,10 @@ public:
     // obligation, and the next flush() rebuilds the whole table (the changed-slot list was consumed when the copy
     // was recorded). A failed vkQueueSubmit is the caller's signal, not ours.
     void table_upload_result(bool submitted) {
+        if (fallback_init_pending_) {
+            fallbacks_ready_ = submitted;
+            fallback_init_pending_ = false;
+        }
         if (!upload_in_flight_) return;
         upload_in_flight_ = false;
         if (submitted) return;
@@ -708,6 +713,7 @@ private:
     VkImageView fallback_view_[dimensions][classes] = {};
     VkSampler fallback_sampler_ = VK_NULL_HANDLE;
     bool fallbacks_ready_ = false;
+    bool fallback_init_pending_ = false;
     std::array<std::vector<std::uint8_t>, dimensions> image_used_;
     std::vector<std::uint8_t> sampler_used_;
     std::vector<Pending> pending_;
