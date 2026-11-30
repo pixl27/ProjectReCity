@@ -133,6 +133,17 @@ struct TexCase {
     bool emulated = false;  // the layer stores the format as another one (D24 as D32S8): only bit-preserving copies
 };
 
+inline void transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
+                       D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = resource;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = before;
+    b.Transition.StateAfter = after;
+    list->ResourceBarrier(1, &b);
+}
+
 // One device with a direct queue, an allocator, a list and a fence.
 struct Run {
     ID3D12Device* device = nullptr;
@@ -189,19 +200,16 @@ struct Run {
                                                          IID_PPV_ARGS(&out.p)));
     }
     void barrier(ID3D12Resource* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
-        D3D12_RESOURCE_BARRIER b{};
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition.pResource = r;
-        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b.Transition.StateBefore = before;
-        b.Transition.StateAfter = after;
-        list->ResourceBarrier(1, &b);
+        transition(list.p, r, before, after);
     }
     // Close, execute, wait. Returns an error text, or an empty string.
     std::string submit() {
         if (const HRESULT hr = list->Close(); FAILED(hr)) { refused = true; return "Close failed 0x" + hex(hr); }
         ID3D12CommandList* lists[] = {list.p};
-        queue->ExecuteCommandLists(1, lists);
+        return execute_and_wait(1, lists);
+    }
+    std::string execute(UINT count, ID3D12CommandList* const* lists) {
+        queue->ExecuteCommandLists(count, lists);
         if (ours) {
             const auto result = rt::d3d12::last_execute_result(queue.p);
             if (result != recity::ReplayResult::success) {
@@ -209,11 +217,27 @@ struct Run {
                 return "the layer refused the list (ReplayResult " + std::to_string(int(result)) + ")";
             }
         }
-        if (FAILED(queue->Signal(fence.p, ++value)) || FAILED(fence->SetEventOnCompletion(value, nullptr)))
-            return "fence wait failed";
+        return {};
+    }
+    std::string wait_for_fence() {
+        if (FAILED(fence->SetEventOnCompletion(value, nullptr))) return "fence wait failed";
         if (fence->GetCompletedValue() < value) return "fence did not complete";
         if (const HRESULT hr = device->GetDeviceRemovedReason(); FAILED(hr)) return "device removed 0x" + hex(hr);
         return {};
+    }
+    std::string wait_for_queue() {
+        if (FAILED(queue->Signal(fence.p, ++value))) return "queue signal failed";
+        return wait_for_fence();
+    }
+    // Earlier lists can still be in flight when a later submission fails.
+    std::string finish_submissions(const std::string& submit_error) {
+        const auto wait_error = wait_for_queue();
+        if (submit_error.empty()) return wait_error;
+        return wait_error.empty() ? submit_error : submit_error + "; " + wait_error;
+    }
+    std::string execute_and_wait(UINT count, ID3D12CommandList* const* lists) {
+        const auto error = execute(count, lists);
+        return error.empty() ? wait_for_queue() : error;
     }
     static std::string hex(HRESULT hr) {
         char text[16];

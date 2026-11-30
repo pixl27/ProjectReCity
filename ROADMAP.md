@@ -46,8 +46,8 @@ game executable.
 | Device objects | queues, command lists, fences, descriptor heaps, committed and reserved resources, RTV/DSV, texture views, samplers, query heaps | ✅ on one GPU |
 | Commands | barriers, clears, uploads, copies (BC included), colour resolves, occlusion / timestamp / pipeline-statistics queries | ✅ on one GPU |
 | **M0** | `D3D12XboxCreateDevice`, frame events + `PresentX`, a stable clear colour for 60 frames | ⬜ no swapchain yet |
-| **M1** | root signature → `s0..s31`, one translated VS+PS, PSO, vertex buffer, draw | ⬜ no root signatures, pipelines or draws yet |
-| **M2** | descriptor heap → bindless sampling, matching a known texture with error 0 | ⬜ |
+| **M1** | root signature → `s0..s31`, one translated VS+PS, PSO, vertex buffer, draw | Vertex-ID, slot-0 POSITION0 and indexed R16/R32 draws match native D3D12 on RX 5700 XT. Interleaved float2 POSITION0 and TEXCOORD0 also match, including reversed VS signature registers and appended UV offsets. Original-bytecode PSO lookup selects synthetic shaders. Retail PSO inputs, other vertex layouts and the shared buffer arena remain open. |
+| **M2** | descriptor heap → bindless sampling, matching a known texture with error 0 | Two indexed draws through separate SRV and sampler root tables match native D3D12 on RX 5700 XT. Changing the SRV selected the second texture. All 8,192 RGBA8 pixels matched, with zero Vulkan validation errors. Direct heap indexing remains open. |
 | **M3** | depth / MRT / render passes / frames in flight; the game's first frame | ⬜ needs the executable |
 | **M4** | compute PSOs, UAVs, indirect dispatch, copy queues, streaming | ⬜ |
 | **M5** | mesh shaders, `ExecuteIndirect`, multi-threaded command lists — a stable open-world frame | ⬜ |

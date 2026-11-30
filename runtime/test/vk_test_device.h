@@ -4,6 +4,7 @@
 #pragma once
 
 #include "vulkan_loader.h"
+#include "../src/vulkan_robustness.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -59,12 +60,14 @@ public:
     bool validation = false;
     bool bc = false;  // textureCompressionBC enabled
     bool bindless = false;         // the features the bindless set 0 needs are enabled
+    bool graphics_descriptor_tables = false;  // translated shaders can load descriptor words by address
     bool partially_bound = false;  // and its slots can stay empty
     bool image_view_min_lod = false;
     bool conditional_rendering = false;  // VK_EXT_conditional_rendering enabled, where available
     bool host_image_copy = false;  // VK_EXT_host_image_copy and hostImageCopy enabled
     bool occlusion_query_precise = false;    // occlusionQueryPrecise enabled
     bool pipeline_statistics_query = false;  // pipelineStatisticsQuery enabled
+    bool robust_buffer_access2 = false;
 
     Device() = default;
     Device(const Device&) = delete;
@@ -254,6 +257,8 @@ public:
                    features12.descriptorBindingStorageImageUpdateAfterBind &&
                    features12.descriptorBindingStorageBufferUpdateAfterBind;
         partially_bound = bindless && features12.descriptorBindingPartiallyBound;
+        graphics_descriptor_tables = bindless && features12.bufferDeviceAddress && features.features.shaderInt64;
+        enable12.bufferDeviceAddress = graphics_descriptor_tables;
         enable12.runtimeDescriptorArray = bindless;
         enable12.descriptorBindingSampledImageUpdateAfterBind = bindless;
         enable12.descriptorBindingStorageImageUpdateAfterBind = bindless;
@@ -266,6 +271,7 @@ public:
         queue_info.queueCount = 1;
         queue_info.pQueuePriorities = &priority;
         VkPhysicalDeviceFeatures enable{};
+        enable.shaderInt64 = graphics_descriptor_tables;
         enable.textureCompressionBC = features.features.textureCompressionBC;  // BC uploads, where available
         bc = features.features.textureCompressionBC == VK_TRUE;
         enable.shaderSampledImageArrayDynamicIndexing = bindless;
@@ -314,6 +320,11 @@ public:
         device_info.pQueueCreateInfos = &queue_info;
         device_info.pEnabledFeatures = &enable;
         std::vector<const char*> device_extensions;
+        VkPhysicalDeviceRobustness2FeaturesEXT robust{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+        robust_buffer_access2 = recity::enable_robust_buffer_access2(physical,
+            instance_fn<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2"),
+            instance_fn<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2"),
+            extensions, bindless, robust, enable, enable13, device_extensions);
         if (image_view_min_lod) device_extensions.push_back(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
         if (conditional_rendering) device_extensions.push_back(conditional_extension);
         if (host_image_copy) device_extensions.push_back(host_image_copy_name);

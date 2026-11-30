@@ -15,7 +15,7 @@ downloads is the third_party/rpf9-explorer submodule, when it is missing. Never 
 
 Stages, in order (each skips work that is already done, so a stopped build continues where it left off):
     check     file names and sizes against game/<version>.json (add --full-check for SHA-256, slow)
-    shaders   carve shaders.rpf, unpack the native RDNA2 code, disassemble, translate to SPIR-V
+    shaders   carve shaders.rpf, unpack the native RDNA2 code, disassemble, translate to SPIR-V and index it
     assets    models (OBJ), texture dictionaries and texture pools (DDS), audio banks (AWC; --wav adds PCM WAV)
     runtime   build the loader (needs the game's executable to run, not to build). Off Windows, or to skip the
               build, --runtime-build DIR takes a Windows build of runtime/ instead (the runtime-windows artifact of
@@ -377,13 +377,14 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
     unpacked = os.path.join(dxbc, "fssm_index.json")      # fssm_unpack.py, the same
     disassembled = os.path.join(dxbc, "disasm.done")      # written here once shader_disasm.py exits with 0
     translated = os.path.join(spirv, "index.json")        # rdna2spirv.py --merge, renamed into place
+    lookup = os.path.join(spirv, "lookup.tsv")             # shader_lookup.py, after translation
     if not os.path.isfile(carved):
         log("shaders: carving shaders.rpf")
-        drop(unpacked, disassembled, translated)
+        drop(unpacked, disassembled, translated, lookup)
         py("shader_carve.py", src, dxbc)
     if not os.path.isfile(unpacked):
         log("shaders: unpacking native code")
-        drop(disassembled, translated)
+        drop(disassembled, translated, lookup)
         py("fssm_unpack.py", dxbc)
     # rdna2spirv.py finds index.json, the .dxbc files and fssm/ in the parent of the .s files' folder, so the
     # disassembly must sit inside the carve folder: next to it, every stage reads as "?" and is rejected.
@@ -402,7 +403,7 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
         need(os.environ.get("LLVM_MC", "llvm-mc"),
              "Install LLVM 21 or newer with the AMDGPU target, or set LLVM_MC to llvm-mc's path or whole command.")
         log("shaders: disassembling (gfx1013)")
-        drop(translated)
+        drop(translated, lookup)
         py("shader_disasm.py", os.path.join(dxbc, "fssm"), "--out", disasm, "--mcpu", "gfx1013", "--jobs", jobs)
         mark_done(disassembled)
     # The translation also depends on the translator's own files, so their digest is kept beside it. A folder without
@@ -418,7 +419,7 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
             had_sources = ""
         if had_sources != sources:
             log("shaders: no matching translator fingerprint for the existing shaders: translating again")
-            drop(translated)
+            drop(translated, lookup)
     # The translation depends on --wave64-emulate, so the mode it was made with is kept beside it. A folder from
     # before the file existed was translated without emulation.
     mode_file = os.path.join(spirv, "wave64_emulate.txt")
@@ -438,8 +439,9 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
     elif had != want and os.path.isfile(translated):
         log(f"shaders: wave64 emulation is now {want} (the shaders were translated with it {had}): "
             "translating again")
-        drop(translated)
+        drop(translated, lookup)
     if not os.path.isfile(translated):
+        drop(lookup)
         need("spirv-as", "Install the Vulkan SDK (it includes spirv-as and spirv-val) and reopen the terminal.")
         need("spirv-val", "Install the Vulkan SDK and reopen the terminal.")
         log(f"shaders: translating RDNA2 to SPIR-V on {jobs} processes (the longest step)")
@@ -452,7 +454,24 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
         with open(sources_file, "w", encoding="utf-8") as f:
             f.write(sources + "\n")
         translate(disasm, spirv, jobs, emulate=emulate)
+    ensure_shader_lookup(work)
     log("shaders: done")
+
+
+def ensure_shader_lookup(work: str) -> str | None:
+    """Return the translated shader directory, refreshing the runtime lookup when needed."""
+    dxbc = os.path.join(work, "shaders", "dxbc")
+    spirv = os.path.join(work, "shaders", "spirv")
+    lookup = os.path.join(spirv, "lookup.tsv")
+    indexes = (os.path.join(dxbc, "index.json"), os.path.join(spirv, "index.json"))
+    producers = (os.path.join(TOOLS, "shader_lookup.py"), os.path.join(TOOLS, "fssm_unpack.py"))
+    try:
+        changed = max(os.stat(p).st_mtime_ns for p in (*indexes, *producers))
+    except FileNotFoundError:
+        return None
+    if not os.path.isfile(lookup) or os.stat(lookup).st_mtime_ns < changed:
+        py("shader_lookup.py", dxbc, spirv)
+    return spirv
 
 
 def mark_done(path: str) -> None:
@@ -555,7 +574,9 @@ def translate(disasm: str, spirv: str, jobs: int, emulate: bool = False) -> None
         if f.startswith("index.part") and f.endswith(".json"):
             os.remove(os.path.join(spirv, f))
     tool = os.path.join(TOOLS, "rdna2spirv.py")
-    extra = ["--wave64-emulate"] if emulate else []
+    extra = ["--fssm-dir", os.path.join(os.path.dirname(disasm), "fssm")]
+    if emulate:
+        extra.append("--wave64-emulate")
     log(f"  rdna2spirv.py {disasm} --out {spirv} --shard 0..{jobs - 1}/{jobs}" + "".join(" " + e for e in extra))
     # --no-asm: keep only the .spv modules; the .spvasm text would add ~35 GB for the corpus
     procs = [subprocess.Popen([sys.executable, "-I", tool, disasm, "--out", spirv, "--shard", f"{i}/{jobs}", "--no-asm",
@@ -678,7 +699,23 @@ exec "${WINE:-wine}" "$here/gta6rt.exe" "$@"
 """
 
 
-def runtime(game: str, out: str, v: dict, runtime_build: str | None = None) -> None:
+def package_shader_lookup(work: str, out: str) -> None:
+    spirv = ensure_shader_lookup(work)
+    sidecar = os.path.join(out, "shader_path.txt")
+    if spirv is None:
+        drop(sidecar)
+        return
+    try:
+        path = os.path.relpath(spirv, out)
+    except ValueError:  # Windows paths on different drives cannot be made relative.
+        path = os.path.abspath(spirv)
+    temp = sidecar + ".tmp"
+    with open(temp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(path + "\n")
+    os.replace(temp, sidecar)
+
+
+def runtime(game: str, out: str, v: dict, runtime_build: str | None = None, *, work: str | None = None) -> None:
     if runtime_build:
         log(f"runtime: using the build in {runtime_build}")
         build = runtime_build
@@ -698,6 +735,8 @@ def runtime(game: str, out: str, v: dict, runtime_build: str | None = None) -> N
         shutil.copy2(built, out)
     with open(os.path.join(out, "game_path.txt"), "w", encoding="utf-8") as f:
         f.write(os.path.abspath(game))
+    if work is not None:
+        package_shader_lookup(work, out)
     start = os.path.join(out, "gta6rt.exe")
     if os.name != "nt":
         start = os.path.join(out, "gta6rt.sh")
@@ -815,7 +854,9 @@ def main() -> int:
     if "assets" in stages:
         assets(game, work, a.wav, a.jobs)
     if "runtime" in stages:
-        runtime(game, out, v, runtime_build)
+        runtime(game, out, v, runtime_build, work=work)
+    elif "shaders" in stages and os.path.isfile(os.path.join(out, RUNTIME_FILES[0])):
+        package_shader_lookup(work, out)
     if "pipelines" in stages:
         pipelines(work, out, a.jobs)
     log(f"finished in {(time.time() - t0) / 60:.0f} min")

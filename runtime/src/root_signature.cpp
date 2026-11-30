@@ -422,49 +422,59 @@ DecodeResult parse_rts0(const uint8_t* data, size_t size) {
     if (!(data[0] == 'D' && data[1] == 'X' && data[2] == 'B' && data[3] == 'C')) {
         return parse_rts0_payload(data, size);
     }
-    // DXBC container walk (mirrors input_signature in tools/rdna2spirv.py):
-    // +28: chunk count, +32: chunk offsets, each chunk is FourCC + u32 size.
-    auto at = [&](size_t off, uint32_t& v) {
-        if (off + 4 > size) return false;
-        v = static_cast<uint32_t>(data[off]) | (static_cast<uint32_t>(data[off + 1]) << 8) |
-            (static_cast<uint32_t>(data[off + 2]) << 16) | (static_cast<uint32_t>(data[off + 3]) << 24);
-        return true;
-    };
-    uint32_t nchunks = 0;
-    if (!at(28, nchunks)) {
+    constexpr size_t header_size = 32;
+    constexpr size_t chunk_header_size = 8;
+    if (size < header_size) {
         out.error = "truncated DXBC header";
         return out;
     }
-    if (nchunks > 1024) {
-        out.error = "absurd DXBC chunk count";
+    const auto u32_at = [data](size_t off) {
+        return static_cast<uint32_t>(data[off]) | (static_cast<uint32_t>(data[off + 1]) << 8) |
+               (static_cast<uint32_t>(data[off + 2]) << 16) | (static_cast<uint32_t>(data[off + 3]) << 24);
+    };
+    // Like DXC, allow a larger caller buffer but validate only the declared container.
+    const size_t extent = u32_at(24);
+    const size_t count = u32_at(28);
+    if (extent < header_size || extent > size) {
+        out.error = "invalid DXBC container size";
         return out;
     }
-    for (uint32_t k = 0; k < nchunks; ++k) {
-        uint32_t off = 0;
-        // NOTE: off and payload_size are u32; promote to size_t BEFORE adding
-        // or a hostile container wraps the check and turns it into an OOB read.
-        if (!at(32 + 4 * static_cast<size_t>(k), off) ||
-            static_cast<size_t>(off) + 8 > size) {
-            out.error = "truncated DXBC chunk table";
+    if (count > 1024 || count > (extent - header_size) / sizeof(uint32_t)) {
+        out.error = "invalid DXBC chunk table size";
+        return out;
+    }
+
+    size_t next = header_size + count * sizeof(uint32_t);
+    const uint8_t* root_payload = nullptr;
+    size_t root_size = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t offset = u32_at(header_size + i * sizeof(uint32_t));
+        if (offset != next || extent - next < chunk_header_size) {
+            out.error = "invalid DXBC chunk offset";
             return out;
         }
-        if (data[off] == 'R' && data[off + 1] == 'T' && data[off + 2] == 'S' && data[off + 3] == '0') {
-            uint32_t payload_size = 0;
-            if (static_cast<size_t>(off) + 8 > size) {
-                out.error = "truncated RTS0 chunk header";
+        const size_t payload_size = u32_at(offset + 4);
+        const size_t payload_offset = offset + chunk_header_size;
+        if (payload_size > extent - payload_offset) {
+            out.error = "DXBC chunk overruns its container";
+            return out;
+        }
+        next = payload_offset + payload_size;
+        if (std::memcmp(data + offset, "RTS0", 4) == 0) {
+            if (root_payload) {
+                out.error = "duplicate RTS0 chunk in DXBC container";
                 return out;
             }
-            payload_size = static_cast<uint32_t>(data[off + 4]) |
-                           (static_cast<uint32_t>(data[off + 5]) << 8) |
-                           (static_cast<uint32_t>(data[off + 6]) << 16) |
-                           (static_cast<uint32_t>(data[off + 7]) << 24);
-            if (static_cast<size_t>(off) + 8 + payload_size > size) {
-                out.error = "RTS0 chunk overruns its container";
-                return out;
-            }
-            return parse_rts0_payload(data + off + 8, payload_size);
+            root_payload = data + payload_offset;
+            root_size = payload_size;
         }
     }
+    if (next != extent) {
+        out.error = "DXBC container size does not match its chunks";
+        return out;
+    }
+    if (root_payload) return parse_rts0_payload(root_payload, root_size);
+
     out.error = "no RTS0 chunk in DXBC container";
     return out;
 }

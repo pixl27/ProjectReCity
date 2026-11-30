@@ -191,29 +191,65 @@ int main() {
         check(!parse_rts0(wild.data(), wild.size()).ok, "wild offset rejected");
     }
 
-    // DXBC container walk: a hand-built container with one RTS0 chunk parses
-    // through the chunk table (same path the MS serializer blob takes).
+    // Validate the whole DXBC container before decoding its RTS0 part.
     {
         const std::vector<uint8_t> payload = build_payload();
+        const auto set_u32 = [](std::vector<uint8_t>& blob, size_t offset, uint32_t value) {
+            for (size_t i = 0; i < 4; ++i) blob[offset + i] = static_cast<uint8_t>(value >> (8 * i));
+        };
         std::vector<uint8_t> blob;
         blob.insert(blob.end(), {'D', 'X', 'B', 'C'});
         blob.insert(blob.end(), 16, 0);  // hash
         put_u32(blob, 1);  // version
-        put_u32(blob, 0);  // file size (patched below)
-        put_u32(blob, 1);  // 1 chunk
-        put_u32(blob, 36);  // chunk offset: 4 magic + 16 hash + 4 ver + 4 size + 4 count + 4 offset
+        put_u32(blob, 0);  // declared size (patched below)
+        put_u32(blob, 2);  // RTS0 followed by an unrelated chunk
+        put_u32(blob, 40);
+        const auto second = static_cast<uint32_t>(48 + payload.size());
+        put_u32(blob, second);
         blob.insert(blob.end(), {'R', 'T', 'S', '0'});
         put_u32(blob, static_cast<uint32_t>(payload.size()));
         blob.insert(blob.end(), payload.begin(), payload.end());
-        const uint32_t total = static_cast<uint32_t>(blob.size());
-        blob[24] = static_cast<uint8_t>(total);
-        blob[25] = static_cast<uint8_t>(total >> 8);
-        blob[26] = static_cast<uint8_t>(total >> 16);
-        blob[27] = static_cast<uint8_t>(total >> 24);
+        blob.insert(blob.end(), {'T', 'E', 'S', 'T'});
+        put_u32(blob, 4);
+        put_u32(blob, 0);
+        const auto total = static_cast<uint32_t>(blob.size());
+        set_u32(blob, 24, total);
+
         const DecodeResult d = parse_rts0(blob.data(), blob.size());
         check(d.ok, "DXBC container walk finds RTS0");
         check(d.sig.params.size() == 2 && d.sig.params[0].num_values == 3,
               "walked RTS0 model matches payload");
+
+        auto mutated = blob;
+        mutated.push_back(0xFF);
+        check(parse_rts0(mutated.data(), mutated.size()).ok, "DXBC allows bytes beyond the declared extent");
+
+        mutated = blob;
+        set_u32(mutated, 24, total + 1);
+        check(!parse_rts0(mutated.data(), mutated.size()).ok, "DXBC declared extent cannot exceed buffer");
+
+        mutated = blob;
+        set_u32(mutated, 24, total - 1);
+        check(!parse_rts0(mutated.data(), mutated.size()).ok, "DXBC part must fit within declared extent");
+
+        mutated = blob;
+        set_u32(mutated, 24, 36);
+        check(!parse_rts0(mutated.data(), mutated.size()).ok, "DXBC full chunk table must fit declared extent");
+
+        mutated = blob;
+        set_u32(mutated, 36, total);
+        check(!parse_rts0(mutated.data(), mutated.size()).ok, "DXBC rejects a missing header after RTS0");
+
+        mutated = blob;
+        set_u32(mutated, second + 4, 0xFFFFFFFFu);
+        check(!parse_rts0(mutated.data(), mutated.size()).ok, "DXBC rejects an overrunning non-RTS0 chunk");
+
+        mutated = blob;
+        mutated[second] = 'R';
+        mutated[second + 1] = 'T';
+        mutated[second + 2] = 'S';
+        mutated[second + 3] = '0';
+        check(!parse_rts0(mutated.data(), mutated.size()).ok, "DXBC rejects duplicate RTS0 chunks");
     }
 
     // RTS0 descriptor tables: the payload is {num_ranges, ranges_offset} and the ranges sit at that offset, as the

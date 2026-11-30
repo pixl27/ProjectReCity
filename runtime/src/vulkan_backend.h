@@ -28,6 +28,8 @@ struct VulkanDeviceFunctions {
     X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkCreateSemaphore)     \
     X(vkDestroySemaphore) X(vkGetSemaphoreCounterValue) X(vkWaitSemaphores) X(vkSignalSemaphore)               \
     X(vkCreateImageView) X(vkDestroyImageView) X(vkCmdPipelineBarrier) X(vkCmdPipelineBarrier2)                \
+    X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers2) X(vkCmdPushConstants) X(vkCmdSetViewport) X(vkCmdSetScissor) \
+    X(vkCmdDraw) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdBindDescriptorSets) X(vkGetBufferDeviceAddress) \
     X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdBeginRendering) X(vkCmdEndRendering)         \
     X(vkCmdClearAttachments) X(vkDeviceWaitIdle) X(vkCreateImage) X(vkDestroyImage)                         \
     X(vkGetImageMemoryRequirements) X(vkBindImageMemory) X(vkCreateBuffer) X(vkDestroyBuffer)                  \
@@ -36,7 +38,7 @@ struct VulkanDeviceFunctions {
     X(vkCmdResolveImage) X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) X(vkCreateSampler) X(vkDestroySampler)     \
     X(vkCmdBeginConditionalRenderingEXT) X(vkCmdEndConditionalRenderingEXT) X(vkCreateQueryPool)            \
     X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdWriteTimestamp) \
-    X(vkCmdCopyQueryPoolResults)
+    X(vkCmdCopyQueryPoolResults) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout)
 #define RECITY_VK_MEMBER(name) PFN_##name name = nullptr;
     RECITY_VK_DEVICE_FUNCTIONS(RECITY_VK_MEMBER)
 #undef RECITY_VK_MEMBER
@@ -66,13 +68,23 @@ class VulkanContext {
 public:
     // conditional_rendering: VK_EXT_conditional_rendering is enabled on `device` (SetPredication).
     VulkanContext(PFN_vkGetDeviceProcAddr get, VkDevice device, bool separate_depth_stencil_layouts,
-                  bool conditional_rendering = false)
+                  bool conditional_rendering = false, bool robust_buffer_access2 = false)
         : device_(device), tracker_(separate_depth_stencil_layouts) {
         loaded_ = vk.load(get, device);
         replay_.pipeline_barrier = vk.vkCmdPipelineBarrier;
         replay_.clear_color_image = vk.vkCmdClearColorImage;
         replay_.clear_depth_stencil_image = vk.vkCmdClearDepthStencilImage;
         replay_.pipeline_barrier2 = vk.vkCmdPipelineBarrier2;
+        replay_.bind_pipeline = vk.vkCmdBindPipeline;
+        replay_.bind_descriptor_sets = vk.vkCmdBindDescriptorSets;
+        replay_.bind_vertex_buffers = vk.vkCmdBindVertexBuffers2;
+        replay_.push_constants = vk.vkCmdPushConstants;
+        replay_.set_viewport = vk.vkCmdSetViewport;
+        replay_.set_scissor = vk.vkCmdSetScissor;
+        replay_.draw = vk.vkCmdDraw;
+        replay_.bind_index_buffer = vk.vkCmdBindIndexBuffer;
+        replay_.draw_indexed = vk.vkCmdDrawIndexed;
+        replay_.robust_buffer_access2 = robust_buffer_access2;
         replay_.begin_rendering = vk.vkCmdBeginRendering;
         replay_.end_rendering = vk.vkCmdEndRendering;
         replay_.clear_attachments = vk.vkCmdClearAttachments;
@@ -166,6 +178,11 @@ public:
     // (timestampValidBits 0). Set by the device before any queue uses it.
     double timestamp_period() const { return timestamp_period_; }
     void set_timestamp_period(double period) { timestamp_period_ = period; }
+
+    void set_viewport_limits(const VkPhysicalDeviceLimits& limits) {
+        replay_.viewport_dimensions = {limits.maxViewportDimensions[0], limits.maxViewportDimensions[1]};
+        replay_.viewport_bounds = {limits.viewportBoundsRange[0], limits.viewportBoundsRange[1]};
+    }
 
     // For tests and traces.
     VkImageLayout layout(ResourceId id, std::uint32_t subresource) {
@@ -322,24 +339,45 @@ public:
     ReplayResult execute(std::span<const CommandList* const> lists) {
         std::lock_guard lock(context_.mutex_);
         std::vector<PreparedList> prepared(lists.size());
-        const auto resolve = [this](ResourceId id) { return context_.resolve(id); };
+        std::vector<std::shared_ptr<void>> draw_objects;
+        std::array<const void*, 3> previous{};
+        auto keep = [&](size_t slot, const std::shared_ptr<void>& owner) {
+            if (owner && previous[slot] != owner.get()) draw_objects.push_back(owner);
+            previous[slot] = owner.get();
+        };
+        LayoutTracker layouts(context_.tracker_.separate_depth_stencil_layouts());
+        std::unordered_map<QueryPool*, QueryPool> queries;
+        const auto resolve = [&](ResourceId id) {
+            const auto* binding = context_.resolve(id);
+            if (binding && binding->image) layouts.copy_resource_from(context_.tracker_, id);
+            return binding;
+        };
         for (std::size_t i = 0; i < lists.size(); ++i) {
             const auto result = prepare(*lists[i], resolve, context_.replay_, prepared[i]);
             if (result != ReplayResult::success) return result;
+            for (auto& command : prepared[i].commands)
+                if (auto* heap = command.queries)
+                    command.queries = &queries.try_emplace(heap, *heap).first->second;
+            for (const auto& command : lists[i]->commands()) {
+                if (const auto* draw = std::get_if<GraphicsDraw>(&command)) {
+                    keep(0, draw->pipeline_owner);
+                    keep(1, draw->heap_owners[0]);
+                    keep(2, draw->heap_owners[1]);
+                }
+            }
         }
-        VkCommandBuffer command_buffer = acquire();
-        if (!command_buffer) return ReplayResult::unsupported;
+        auto* slot = acquire();
+        if (!slot) return ReplayResult::unsupported;
+        const VkCommandBuffer command_buffer = slot->buffer;
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        context_.vk.vkBeginCommandBuffer(command_buffer, &begin);
+        if (context_.vk.vkBeginCommandBuffer(command_buffer, &begin) != VK_SUCCESS)
+            return ReplayResult::unsupported;
         if (context_.bindless_prepare_ && !context_.bindless_prepare_(command_buffer)) {
-            // The command buffer holds at most what the set recorded for itself; submit it so the buffer is reused.
-            context_.vk.vkEndCommandBuffer(command_buffer);
-            const bool submitted = submit(command_buffer, VK_NULL_HANDLE, 0);
-            if (context_.bindless_commit_) context_.bindless_commit_(submitted);
+            if (context_.bindless_commit_) context_.bindless_commit_(false);
             return ReplayResult::unsupported;
         }
-        for (const auto& list : prepared) emit(list, command_buffer, context_.replay_, &context_.tracker_);
+        for (const auto& list : prepared) emit(list, command_buffer, context_.replay_, &layouts);
         // A fence wait on the CPU makes GPU writes visible to the host only after a barrier to the host domain:
         // readback buffers are read through Map once the application has waited.
         VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -347,8 +385,14 @@ public:
         host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
         context_.vk.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                                          0, 1, &host, 0, nullptr, 0, nullptr);
-        context_.vk.vkEndCommandBuffer(command_buffer);
-        const bool submitted = submit(command_buffer, VK_NULL_HANDLE, 0);
+        const bool submitted = context_.vk.vkEndCommandBuffer(command_buffer) == VK_SUCCESS &&
+                               submit(command_buffer, VK_NULL_HANDLE, 0);
+        if (submitted) {
+            layouts.commit_to(context_.tracker_);
+            for (auto& [heap, recorded] : queries) heap->ended = std::move(recorded.ended);
+            slot->ticket = submitted_;
+            slot->draw_objects = std::move(draw_objects);
+        }
         if (context_.bindless_commit_) context_.bindless_commit_(submitted);
         return submitted ? ReplayResult::success : ReplayResult::unsupported;
     }
@@ -369,14 +413,22 @@ public:
     }
 
 private:
-    VkCommandBuffer acquire() {
+    struct BufferSlot {
+        VkCommandBuffer buffer;
+        std::uint64_t ticket;
+        std::vector<std::shared_ptr<void>> draw_objects;
+    };
+
+    BufferSlot* acquire() {
         std::uint64_t done = 0;
-        context_.vk.vkGetSemaphoreCounterValue(context_.device(), progress_, &done);
+        if (context_.vk.vkGetSemaphoreCounterValue(context_.device(), progress_, &done) != VK_SUCCESS)
+            return nullptr;
         for (auto& slot : buffers_) {
-            if (slot.second > done) continue;
-            context_.vk.vkResetCommandBuffer(slot.first, 0);
-            slot.second = UINT64_MAX;  // in use until submitted
-            return slot.first;
+            if (slot.ticket > done) continue;
+            if (context_.vk.vkResetCommandBuffer(slot.buffer, 0) != VK_SUCCESS) return nullptr;
+            slot.draw_objects.clear();
+            slot.ticket = 0;
+            return &slot;
         }
         VkCommandBufferAllocateInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         info.commandPool = pool_;
@@ -385,12 +437,12 @@ private:
         VkCommandBuffer command_buffer = VK_NULL_HANDLE;
         if (context_.vk.vkAllocateCommandBuffers(context_.device(), &info, &command_buffer) != VK_SUCCESS)
             return VK_NULL_HANDLE;
-        buffers_.push_back({command_buffer, UINT64_MAX});
-        return command_buffer;
+        buffers_.push_back({command_buffer, 0, {}});
+        return &buffers_.back();
     }
 
     bool submit(VkCommandBuffer command_buffer, VkSemaphore fence, std::uint64_t value) {
-        const std::uint64_t ticket = ++submitted_;
+        const std::uint64_t ticket = submitted_ + 1;
         std::vector<VkSemaphore> signals{progress_};
         std::vector<std::uint64_t> signal_values{ticket};
         if (fence) {
@@ -416,10 +468,11 @@ private:
             std::lock_guard lock(context_.submit_mutex());
             ok = context_.vk.vkQueueSubmit(queue_, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS;
         }
-        waits_.clear();
-        wait_values_.clear();
-        for (auto& slot : buffers_)
-            if (slot.first == command_buffer) slot.second = ticket;
+        if (ok) {
+            submitted_ = ticket;
+            waits_.clear();
+            wait_values_.clear();
+        }
         return ok;
     }
 
@@ -428,7 +481,7 @@ private:
     VkCommandPool pool_ = VK_NULL_HANDLE;
     VkSemaphore progress_ = VK_NULL_HANDLE;  // our own timeline: which command buffers are done
     std::uint64_t submitted_ = 0;
-    std::vector<std::pair<VkCommandBuffer, std::uint64_t>> buffers_;  // buffer, ticket that frees it
+    std::vector<BufferSlot> buffers_;
     std::vector<VkSemaphore> waits_;
     std::vector<std::uint64_t> wait_values_;
     bool ok_ = false;
