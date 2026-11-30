@@ -740,6 +740,141 @@ class BlockRebuildTest(unittest.TestCase):
         with self.assertRaises(bcpack.BcpackError):
             bcpack.decode(raw_bad, 6, 16)
 
+    def test_bptc_history_metadata_requires_values(self):
+        slot = "42"
+        other_slot = "43"
+        lanes = [[0, 0] for _ in range(16)]
+        lanes[1] = list(_deint4(256 - int(slot)))
+        bc6h = {
+            "endpointHistory": {slot: [[0] * 4] * 3},
+            "indexHistory": {slot: [0] * 16},
+            "endpointClass": {slot: 3},
+            "indexClass": {slot: 3},
+        }
+        bc7 = {
+            "historyEndpoints": {slot: [0] * 24},
+            "historyIndices": {slot: [0] * 32},
+            "historyEndpointBits": {slot: [8, 7, 7, 7] * 6},
+            "historyEndpointConfirmedBits": {slot: [8, 7, 7, 7] * 6},
+            "historyIndexBits": {slot: [4] * 32},
+            "historyIndexConfirmedBits": {slot: [4] * 32},
+        }
+        cases = (
+            (6, "bc6h", bc6h, (10, 0), 3, (
+                ("endpoint", "endpointHistory", "unknown", (
+                    [None] * 3, [[-1, 0, 0, 0]] * 3, [[65536, 0, 0, 0]] * 3,
+                    [[0, 1024, 0, 0]] * 3, [[0, 0, 64, 0]] * 3, [[0, 0, 0, 64]] * 3,
+                )),
+                ("index", "indexHistory", "unknown", ([None] * 16, [0] * 15 + [-1], [0] * 15 + [16])),
+                ("endpoint", "endpointClass", "unknown", (3.5,)),
+                ("index", "indexClass", "unknown", (4,)),
+            )),
+            (7, "bc7", bc7, self._bc7_sig_pair(bptc.load_bc7(), 6, 0, 0, 0),
+             1 << 6, (
+                 ("endpoint", "historyEndpoints", "unknown", ([None] * 24, [-1] * 24, [256] * 24)),
+                 ("index", "historyIndices", "unknown", ([None] * 32, [0] * 15 + [-1] * 17, [16] * 32)),
+                 ("endpoint", "historyEndpointBits", "unknown", ([9] * 24,)),
+                 ("endpoint", "historyEndpointConfirmedBits", "unconfirmed", ([9] * 24,)),
+                 ("index", "historyIndexBits", "unknown", ([5] * 32,)),
+                 ("index", "historyIndexConfirmedBits", "unconfirmed", ([5] * 32,)),
+             )),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for codec, name, section, signature, block, fields in cases:
+                lanes[15] = list(signature)
+                raw = encode_lanes(lanes, codec)
+                expected = block.to_bytes(16, "little")
+                self.assertEqual(bcpack.decode(raw, codec, 16, history={name: section}), expected)
+                neighbor = [symbols.copy() for symbols in lanes]
+                neighbor[1] = list(_deint4(256 - int(other_slot)))
+                neighbor_raw = encode_lanes(neighbor, codec)
+                section = {
+                    key: {**entries, other_slot: entries[slot]}
+                    for key, entries in section.items()
+                }
+                self_contained = [symbols.copy() for symbols in lanes]
+                self_contained[1] = [0, 0]
+                if codec == 6:
+                    self_contained[11][0] = _pack_ix_pair(_zig(-8), 0, 0)
+                self_contained_raw = encode_lanes(self_contained, codec)
+                self_contained_block = bcpack.decode(self_contained_raw, codec, 16)
+                for kind, field, state, invalid in fields:
+                    dense = [None] * 256
+                    dense[int(other_slot)] = section[field][other_slot]
+                    sparse = {other_slot: section[field][other_slot]}
+                    forms = (sparse, {**sparse, slot: None}, dense)
+                    forms += tuple({**sparse, slot: value} for value in invalid)
+                    for variant, entries in enumerate(forms):
+                        with self.subTest(codec=name, field=field, variant=variant):
+                            path = os.path.join(tmp, f"{name}-{field}-{variant}.json")
+                            with open(path, "w", encoding="utf-8") as fh:
+                                json.dump({name: {**section, field: entries}}, fh)
+                            with self.assertRaisesRegex(
+                                bcpack.BcpackProvisionalError,
+                                f"{state} built-in {kind} history entry {slot}",
+                            ):
+                                bcpack.decode(raw, codec, 16, history=path)
+                            if codec == 6 and variant >= 3:
+                                _, flags = bcpack.decode_with_info(
+                                    raw, codec, 16, allow_provisional=True, history=path,
+                                )
+                                self.assertIn(f"BC6H unknown history {kind} {slot} (1 blocks)", flags)
+                            self.assertEqual(bcpack.decode(neighbor_raw, codec, 16, history=path), expected)
+                            self.assertEqual(
+                                bcpack.decode(self_contained_raw, codec, 16, history=path),
+                                self_contained_block,
+                            )
+
+    def test_bc7_history_last_resort_markers(self):
+        for markers in ([None], 0, 4, [[42, None], [43, 1]]):
+            with self.subTest(markers=markers):
+                with self.assertRaisesRegex(ValueError, "historyEndpointLastResort"):
+                    bptc.load_bc7({"bc7": {"historyEndpointLastResort": markers}})
+        table = bptc.load_bc7({"bc7": {"historyEndpointLastResort": [[42, 0], [43, 1, 1, 2]]}})
+        self.assertEqual(table["last_resort"], frozenset({(42, 0), (43, 14)}))
+
+    def test_bptc_history_accepts_maximum_predictors(self):
+        endpoint = (65535, 1023, 63, 63)
+        eh, ih, ec, ic = bptc.load_bc6h({
+            "endpointHistory": {42: [endpoint] * 3}, "endpointClass": {42: 3},
+            "indexHistory": {42: [15] * 16}, "indexClass": {42: 3},
+        })
+        self.assertEqual((eh[42], ih[42], ec[42], ic[42]), ((endpoint,) * 3, (15,) * 16, 3, 3))
+
+        table = bptc.load_bc7({
+            "historyEndpoints": {42: [255] * 24}, "historyEndpointConfirmedBits": {42: [8] * 24},
+            "historyIndices": {42: [15] * 32}, "historyIndexConfirmedBits": {42: [4] * 32},
+        })
+        self.assertEqual(table["history_endpoints"][42], (255,) * 24)
+        self.assertEqual(table["history_endpoint_confirmed_bits"][42], (8,) * 24)
+        self.assertEqual(table["history_indices"][42], (15,) * 32)
+        self.assertEqual(table["history_index_confirmed_bits"][42], (4,) * 32)
+
+    def test_bc6h_history_endpoint_confirmed_bits(self):
+        full = ((16, 10, 6, 6),) * 3
+        partial = ((12, 8, 0, 0),) * 3
+        empty = ((0, 0, 0, 0),) * 3
+        history = {"bc6h": {
+            "endpointHistory": {i: empty for i in range(40, 46)},
+            "endpointClass": {i: 3 for i in range(40, 47)},
+            "endpointConfirmedBits": {
+                41: full, 42: partial, 43: empty, 44: ((17, 10, 6, 6),) * 3,
+                45: None, 46: full,
+            },
+        }}
+        eh, ih, ec, ic, endpoint_bits = bptc.load_bc6h(history, include_endpoint_bits=True)
+        self.assertEqual(endpoint_bits, {41: full, 42: partial, 43: empty})
+        self.assertEqual(ec[40:47], (3, 3, 1, 0, 0, 0, 0))
+        self.assertEqual(bptc.load_bc6h(history), (eh, ih, ec, ic))
+        self.assertEqual(bptc.load_bc6h(include_endpoint_bits=True)[4], {})
+
+    def test_bptc_history_codec_section_must_be_an_object(self):
+        for codec, load in (("bc6h", bptc.load_bc6h), ("bc7", bptc.load_bc7)):
+            for section in (None, []):
+                with self.subTest(codec=codec, section=section):
+                    with self.assertRaisesRegex(ValueError, f"{codec}: expected a JSON object"):
+                        load({codec: section})
+
     def test_bc7_config_completeness_and_empty_defaults(self):
         # BC7_CONFIG must be a bijection over all 285 valid D3D11 BC7 mode
         # configurations plus the (255, 255, 0, 0) sentinel at rank 285.

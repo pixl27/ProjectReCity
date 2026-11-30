@@ -4,8 +4,23 @@ using System.Diagnostics;
 using System.Text.Json;
 using RpfPreview.Core;
 
-if (args.Length < 3) { Console.WriteLine("usage: rpf9dump ttpf|models|textures <source> <outdir>"); return 2; }
+if (args.Length < 3) { Console.WriteLine("usage: rpf9dump ttpf|models|textures|audio|xma <source> <outdir> [--history <path> for ttpf]"); return 2; }
 string mode = args[0], src = Path.GetFullPath(args[1]), outRoot = Path.GetFullPath(args[2]);
+string? history = null;
+if (mode == "ttpf" && args.Length != 3)
+{
+    if (args.Length != 5 || args[3] != "--history" || string.IsNullOrWhiteSpace(args[4]))
+    {
+        Console.Error.WriteLine("usage: rpf9dump ttpf <pool> <outdir> [--history <JSON file or directory>]");
+        return 2;
+    }
+    history = Path.GetFullPath(args[4]);
+    if (!File.Exists(history) && !Directory.Exists(history))
+    {
+        Console.Error.WriteLine($"BCPack history path does not exist: {history}");
+        return 2;
+    }
+}
 var json = new JsonSerializerOptions { WriteIndented = true };
 var sw = Stopwatch.StartNew();
 string baseName = Path.GetFileNameWithoutExtension(src);
@@ -16,19 +31,56 @@ int ok = 0, fail = 0, skip = 0;
 if (mode == "ttpf")
 {
     var info = TtpfReader.Inspect(src);
+    Dictionary<int, string?> decoded;
+    try { decoded = BcpackExport.Run(info, outDir, history); }
+    catch (Exception e) when (e is IOException or System.ComponentModel.Win32Exception or JsonException)
+    {
+        Console.Error.WriteLine($"BCPack export failed: {e.Message} Set RECITY_PYTHON to a Python 3 executable if needed.");
+        return 1;
+    }
     var rows = new List<object>();
+    int written = 0, topOnly = 0, lowerOnly = 0;
     foreach (var t in info.Textures)
     {
-        string name = $"{t.Index:D6}_{Util.Safe(Path.GetFileNameWithoutExtension(t.Name))}.dds";
-        rows.Add(new { t.Index, t.Name, t.Id, AssetKey = t.AssetKey.ToString("X16"), t.Width, t.Height, t.DxgiFormat, t.Mips, t.SourceMips, t.BaseMipLevel, t.Limitation, File = t.CanExtract ? name : null });
-        if (!t.CanExtract) { skip++; continue; }
-        string path = Path.Combine(outDir, name);
-        if (File.Exists(path)) { ok++; continue; }
-        try { Util.WriteAllBytes(path, TtpfReader.CreateDds(src, t.Index)); ok++; }
-        catch (Exception e) { fail++; if (fail <= 5) Console.WriteLine($"  fail {t.Index}: {e.GetType().Name} {e.Message}"); }
-        if ((ok + fail) % 5000 == 0) Console.WriteLine($"  {ok + fail}/{info.Textures.Count}");
+        string name = BcpackExport.FileName(t);
+        bool attempted = decoded.TryGetValue(t.Index, out string? error);
+        bool full = attempted && error is null;
+        string? file = null;
+        if (full) file = name;
+        else if (t.CanExtract)
+        {
+            string path = Path.Combine(outDir, name);
+            try
+            {
+                // A previous run may have upgraded this partial chain at the same path.
+                if (t.PartialMips || !File.Exists(path))
+                    Util.WriteAllBytes(path, TtpfReader.CreateDds(src, t.Index));
+                file = name;
+            }
+            catch (Exception e) { error = $"{error} {e.GetType().Name}: {e.Message}".Trim(); }
+        }
+        if (error is not null) { if (++fail <= 5) Console.Error.WriteLine($"  fail {t.Index}: {error}"); }
+        else if (file is null) skip++;
+        else ok++;
+        if (file is not null)
+        {
+            written++;
+            if (!full && t.TopOnly) topOnly++;
+            if (!full && t.BaseMipLevel > 0) lowerOnly++;
+        }
+        rows.Add(new { t.Index, t.Name, t.Id, AssetKey = t.AssetKey.ToString("X16"), t.Width, t.Height,
+            t.DxgiFormat, Mips = full ? t.SourceMips : t.Mips, t.SourceMips, BaseMipLevel = full ? 0 : t.BaseMipLevel,
+            Limitation = full ? null : error ?? t.Limitation, File = file });
+        if ((t.Index + 1) % 5000 == 0) Console.WriteLine($"  {t.Index + 1}/{info.Textures.Count}");
     }
-    Util.WriteAllText(Path.Combine(outDir, "manifest.json"), JsonSerializer.Serialize(new { src, info.Version, Count = info.Textures.Count, info.Metadata, Textures = rows }, json));
+    var metadata = new Dictionary<string, string>(info.Metadata);
+    metadata["Supported DDS exports"] = written.ToString("N0");
+    metadata["Top-mip-only exports"] = topOnly.ToString("N0");
+    metadata["Lower-mip-only exports"] = lowerOnly.ToString("N0");
+    metadata["Source access"] = "Read-only; raw/zlib and strict BCPack BC1, BC3, BC4, BC5, BC6H, BC7";
+    metadata.Remove("Remaining layouts");
+    Util.WriteAllText(Path.Combine(outDir, "manifest.json"), JsonSerializer.Serialize(new {
+        TtpfExportVersion = fail == 0 ? 3 : 0, src, info.Version, Count = info.Textures.Count, Metadata = metadata, Textures = rows }, json));
 }
 else if (mode == "audio")
 {
@@ -183,4 +235,4 @@ else if (mode is "models" or "textures")
     File.Move(partial, manifestPath, true);
 }
 Console.WriteLine($"{mode} {baseName}: ok={ok} fail={fail} skip={skip} in {sw.Elapsed.TotalSeconds:0}s");
-return 0;
+return mode == "ttpf" && fail != 0 ? 1 : 0;

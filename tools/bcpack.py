@@ -715,6 +715,17 @@ def _bc6h_stream_w(mode, w):
     return w
 
 
+def _bc6h_missing_precision(confirmed, base, deltas, regions):
+    for channel, dc in enumerate(deltas):
+        # One-region modes derive their next y/z state from w/x; they never
+        # use the predictor's y/z to produce output or a subsequent prediction.
+        yz = dc if regions == 2 else 0
+        for field, have, need in zip("wxyz", confirmed[channel], (base, dc, yz, yz)):
+            if have < need:
+                return f"{'RGB'[channel]}.{field} needs {need} confirmed bits, has {have}"
+    return None
+
+
 def _bc6h_blocks(lanes, nblocks, provisional, *, history=None):
     """Rebuild `nblocks` 16-byte BC6H blocks from the 16 BCPack lanes.
 
@@ -725,7 +736,9 @@ def _bc6h_blocks(lanes, nblocks, provisional, *, history=None):
     """
     if len(lanes[0]) != 2 * nblocks:
         raise BcpackError("BC6H lane length does not match the block count")
-    eh_table, ih_table, eclass, iclass = _bptc.load_bc6h(history)
+    eh_table, ih_table, eclass, iclass, ep_bits, ix_bits = _bptc.load_bc6h(
+        history, include_endpoint_bits=True, include_index_bits=True
+    )
     anchor2 = _bptc.BC7_ANCHOR2
     out = bytearray(nblocks * 16)
     st_e = [None] * nblocks
@@ -747,6 +760,7 @@ def _bc6h_blocks(lanes, nblocks, provisional, *, history=None):
         code = _BC6H_CODE[mode]
         trans, base, deltas, reg = _BC6H_INFO[code]
         part = l15[b] if l15[b] < 31 else 31
+        ibits = 3 if reg == 2 else 4
 
         di = _inter8(l1[a], l1[b])
         de = (di + _unzig(_inter8(l0[a], l0[b]))) & 255
@@ -758,7 +772,16 @@ def _bc6h_blocks(lanes, nblocks, provisional, *, history=None):
         else:
             entry = 256 + i - de
             eref = eh_table[entry]
-            eroot[i] = entry
+            if entry in ep_bits:
+                missing = _bc6h_missing_precision(ep_bits[entry], base, deltas, reg)
+                if missing:
+                    if provisional is None:
+                        raise BcpackProvisionalError(
+                            f"BC6H block {i} references endpoint history entry {entry}: mode {mode}, {missing}"
+                        )
+                    eroot[i] = entry
+            else:
+                eroot[i] = entry
         if eroot[i] >= 0:
             r = eroot[i]
             ends[r] = ends.get(r, 0) + 1
@@ -771,7 +794,18 @@ def _bc6h_blocks(lanes, nblocks, provisional, *, history=None):
         else:
             entry = 256 + i - di
             iref = ih_table[entry]
-            iroot[i] = entry
+            if entry in ix_bits:
+                for pixel, known in enumerate(ix_bits[entry]):
+                    if known < ibits:
+                        if provisional is None:
+                            raise BcpackProvisionalError(
+                                f"BC6H block {i} references index history entry {entry}: mode {mode}, "
+                                f"pixel {pixel} needs {ibits} confirmed bits, has {known}"
+                            )
+                        iroot[i] = entry
+                        break
+            else:
+                iroot[i] = entry
         if iroot[i] >= 0:
             r = iroot[i]
             idxs[r] = idxs.get(r, 0) + 1
@@ -804,7 +838,6 @@ def _bc6h_blocks(lanes, nblocks, provisional, *, history=None):
                 f_block[c] = (_bc6h_stream_w(mode, w), x, 0, 0)
         st_e[i] = (st_block[0], st_block[1], st_block[2])
 
-        ibits = 3 if reg == 2 else 4
         imask = (1 << ibits) - 1
         ishift = 4 - ibits
         ix_block = [0] * 16
@@ -921,6 +954,18 @@ def _bc7_field_bits(mode, rot):
     return [w[c] + (1 if (pk and c == 0) else 0) if w[c] else 0 for c in range(4)]
 
 
+def _bptc_external_references(lanes, nblocks):
+    """Yield blocks whose endpoint or index predictor precedes the chunk."""
+    l0, l1 = lanes[:2]
+    # Both distances are unsigned bytes, so later blocks can only refer in-chunk.
+    for i in range(min(nblocks, 255)):
+        a = 2 * i
+        di = _inter8(l1[a], l1[a + 1])
+        de = (di + _unzig(_inter8(l0[a], l0[a + 1]))) & 255
+        if de > i or di > i:
+            yield i, de, di
+
+
 def _bc7_check(lanes, nblocks, table, provisional, *, has_history=False):
     """Validate signatures and built-in history coverage for a BC7 chunk.
 
@@ -932,7 +977,7 @@ def _bc7_check(lanes, nblocks, table, provisional, *, has_history=False):
     """
     cfg = table["config"]
     rank_of = table["rank_of"]
-    l0, l1, l15 = lanes[0], lanes[1], lanes[15]
+    l15 = lanes[15]
     ranks = set()
     for a, b in set(zip(l15[0::2], l15[1::2])):
         rank = rank_of[a * 16 + b] if a < 32 and b < 16 else -1
@@ -948,11 +993,9 @@ def _bc7_check(lanes, nblocks, table, provisional, *, has_history=False):
 
     need_e = {}
     need_i = {}
-    for i in range(min(nblocks, 256)):
+    for i, de, di in _bptc_external_references(lanes, nblocks):
         rank = rank_of[l15[2 * i] * 16 + l15[2 * i + 1]]
         mode, _, rot, _ = cfg[rank]
-        di = _inter8(l1[2 * i], l1[2 * i + 1])
-        de = (di + _unzig(_inter8(l0[2 * i], l0[2 * i + 1]))) & 255
         if de > i:
             bits = _bc7_field_bits(mode, rot)
             row = need_e.setdefault(256 + i - de, [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]])
@@ -1297,6 +1340,8 @@ def decode_with_info(raw, codec, out_size, *, allow_provisional=False, history=N
     nblocks = out_size // BLOCK_BYTES[codec]
     prov = set() if allow_provisional else None
     if codec in (6, 7):
+        if history is not None and next(_bptc_external_references(lanes, nblocks), None) is None:
+            history = None
         data = rebuilder(lanes, nblocks, prov, history=history)
     else:
         data = rebuilder(lanes, nblocks, prov)
