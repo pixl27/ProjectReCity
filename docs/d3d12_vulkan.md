@@ -3,7 +3,7 @@
 **Status: in progress. A Vulkan-backed `ID3D12Device` (queues, allocators, command lists, fences, descriptor heaps,
 render-target and depth views, texture views and samplers, committed and reserved buffers, 2D textures and 3D texture transfers and color clears, and query heaps)
 runs behind the Xbox-ABI device proxy (section 3.2). `D3D12XboxCreateDevice` uses it when `RECITY_D3D12=vulkan` is
-set and the host PC device otherwise. Buffer views, root signatures, PSOs, draws and the swapchain are not
+set and the host PC device otherwise. Buffer views, PSOs, draws and the swapchain are not
 implemented.** This is the plan for replacing the console's
 `d3d12_xs.dll` with an implementation that records D3D12 commands and replays them on Vulkan, while producing
 exactly the shader-visible contract that `tools/rdna2spirv.py` already emits against (see
@@ -336,8 +336,58 @@ What is implemented (all of it testable without the game):
   the inner device, so `GetDevice` always returns the Xbox-ABI object. All D3D12 queues share one graphics
   `VkQueue` behind a submit lock (question 12).
 
-Descriptors and the bindless set (milestone M2, without the pipelines that will bind the set), from the shader's
-side inwards:
+The graphics path supports finite SRV and sampler root tables on devices with bindless indexing,
+buffer device address and shaderInt64. Each indexed draw retains its selected heaps and table offsets.
+The translated pixel shader reads the T# and S# from mapped descriptor storage and uses set 0 for sampling.
+`d3d12_textured_quad` records two draws in one command list. It switches the 8×8 texture between draws,
+keeps the point-wrap sampler bound, and compares both 64×64 RGBA8 readbacks with native D3D12 on the
+same adapter and with an integer reference for nearest filtering and wrap.
+In `d3d12_heap_switch`, the second draw replaces both shader-visible heaps and rebinds both root tables at
+slot 1. The first pair selects texture A with point-wrap, the second selects texture B with point-clamp.
+Both samplers select the 8×8 mip with MinLOD 1. The 16×16 base mip contains a distinct solid color
+so a fallback point-clamp sampler at LOD 0 would be visible in the readback.
+`d3d12_separate_heap_switches` changes one heap at a time in one command list. Its five draws sample
+A/WRAP, B/WRAP, B/CLAMP, A/CLAMP and A/WRAP. The last two draws bind the original texture heap and then
+the original sampler heap. Each switch rebinds both root tables at slot 1. The test compares all five
+readbacks with native D3D12 and a CPU reference, counts changed pixels between adjacent frames, and
+directly compares the fifth readback with the first on each backend.
+`d3d12_batch_two_lists` records A/WRAP and B/CLAMP on two direct lists with separate allocators.
+Each list binds its own graphics state and heaps and copies the shared render target to its own readback
+buffer. One `ExecuteCommandLists(2, ...)` submits both lists in order. After the fence completes, the
+test compares each readback with native D3D12 on the same adapter and with the CPU reference.
+`d3d12_reverse_batch` records A/WRAP first and B/CLAMP second after a separate texture upload.
+It submits the closed lists as `[B, A]`, then reuses them as `[A, B]` for the control. Both lists start
+and finish with the shared target in COPY_SOURCE. After each batch a separate copy reads the final target.
+Its pixels must match A in reverse order and B in forward order. For each order the tests compare both
+draw snapshots and the independent final surface pixel by pixel with native D3D12 and the CPU model.
+
+`d3d12_split_submits` sends each draw in its own `ExecuteCommandLists(1)` call on the same DIRECT
+queue. A third, copy-only list captures the shared surface, then the test signals and waits for one fence.
+`d3d12_gated_submits` holds those submissions behind a GPU wait and reads the pending final fence
+before releasing the gate. `d3d12_queue_handoff` sends the first draw to one DIRECT queue, signals a
+fence there, and queues a GPU wait for that value on a second DIRECT queue before the second draw.
+The CPU waits for completion after the final copy on the second queue.
+
+`d3d12_sample_previous_target` renders B/CLAMP, transitions that render target to a pixel shader
+resource, and samples it with WRAP on a second draw into a fresh target. It submits the two lists
+separately and waits once. The CPU computes the second image by sampling the expected first image.
+
+`d3d12_sample_across_queues` uses the same producer and consumer on two DIRECT queues.
+Q0 signals its fence after rendering B/CLAMP. Q1 waits on the GPU, samples that surface with WRAP,
+and signals completion after copying the second image. The CPU waits once at the end. The
+`d3d12_sample_across_queues_clamp` control changes the consumer sampler to CLAMP.
+`d3d12_feedback_ping_pong` runs four dependent draws on Q0 → Q1 → Q0 → Q1. It reuses the same two
+textures as alternating render targets and shader inputs and takes a separate readback for each draw.
+Every image is compared with native D3D12 on the same adapter and with the CPU sampling model.
+The test also inspects successful Vulkan submissions, since both logical queues share a `VkQueue`.
+It checks the semaphore and timeline value at every handoff and checks for host waits between the
+first draw submission and the final signal.
+
+`d3d12_textured_quad` also draws with a shared signature and leaves its SRV and sampler tables unset when the shaders
+read only root constants. For a stage that reads descriptors, the current PSO requires every table visible
+to that stage to be set.
+
+The bindless set contains the following components.
 - **`runtime/src/vulkan_bindless.h`**: set 0 itself, the twenty bindings the translator declares, with the array
   sizes `vk_pipeline_check` uses, and `DescriptorTable` (`runtime/src/descriptor_table.h`, section 5.1) behind
   binding 2. One set for the device. Details:
@@ -411,14 +461,64 @@ A typed 3D color target supports default and explicit RTVs. The default covers m
 `WSize` select the depth slices in an explicit view's mip. `d3d12_clear_test --volume` checks full and
 rectangular clears of overlapping slice ranges against both Windows WARP and expected RGBA bytes.
 
+The Vulkan device creates root signatures for serialized DXBC 1.0/1.1 signatures with up to 32 dwords of
+root constants visible to all stages, VS, or PS, and with no flags except optional input-assembler input
+layout. It retains the parsed signature and packed SGPR map and owns a Vulkan pipeline layout with bindless
+set 0 and the translator's 144-byte VS/PS push-constant range. Signatures that need spill storage and devices
+without the bindless set or enough push-constant space are refused.
+
+For a graphics PSO, the runtime looks up each VS and PS using the stage, SHA-256 and length of the
+bytecode supplied to `CreateGraphicsPipelineState`. The shaders stage indexes the complete carved DXBC
+and selected unpacked FSSM for each available translated module in `lookup.tsv` beside the SPIR-V files.
+The runtime stage writes `shader_path.txt` beside the executable to locate that directory. Without the
+sidecar the runtime looks under `shaders/` beside the executable. `RECITY_SHADER_INDEX` can point to an
+explicit index. An unindexed shader returns `HRESULT_FROM_WIN32(ERROR_NOT_FOUND)` and a null PSO.
+Host callers can also pass translated modules via `translated_shader_blob`.
+
+A direct command list snapshots the PSO, bound RTV, viewport, scissor and packed
+root constants on each `DrawInstanced`. The supported path uses vertex IDs or slot-0 float2 inputs
+(POSITION0 with optional TEXCOORD0), one single-sample RGBA8 UNORM
+target and a triangle list with solid fill, no culling, blending or depth. In `d3d12_triangle`, four draws
+update a pixel shader's color through both D3D12 root-constant setters. All 64 × 64 pixels of each draw,
+including the diagonal edge, are checked against equivalent native D3D12 on the same adapter. The fixture
+shaders are handwritten RDNA2 assembled with llvm-mc and translated with rdna2spirv.py.
+
+`d3d12_shader_lookup` supplies identical compiled DXBC blobs to the proxy and native D3D12 on the same
+adapter. The offline fixture pairs each known DXBC with a handwritten RDNA2 equivalent. One PS exports
+RGBA and the other swaps red and blue. The test compares all four channels for each pixel in four draws
+per shader, with a valid unindexed PS between them. The byte format supplied by a retail game's PSO
+still needs a capture from that path.
+
+`d3d12_vertex_buffer` instead supplies vertex positions from slot 0 as `R32G32_FLOAT`. The translated VS
+declares a float vector at location 0 and consumes the fetched (x, y, 0, 1). The host must pair this test
+layout with a translated shader whose D3D input signature assigns POSITION0 to register 0. The host
+SPIR-V envelope uses that convention. For two attributes the runtime uses the original DXBC input
+signature to match the layout's semantic name and index to each translated shader location.
+Each draw snapshots the address, size and stride from `IASetVertexBuffers`. Replay resolves the view on the
+owning device and binds its stride with `vkCmdBindVertexBuffers2`. The test switches between an upload buffer
+and a copied default-heap buffer on the same PSO. It compares both shapes to native D3D12 on the same adapter.
+
+`d3d12_vertex_uv` samples an asymmetric texture using TEXCOORD0 from the same vertex as POSITION0.
+The two float2 attributes begin at bytes 4 and 12 of a 24-byte vertex. The layout lists TEXCOORD first
+with explicit offsets. `d3d12_vertex_uv_append` appends TEXCOORD after POSITION in the layout and uses
+a VS with their signature registers reversed. Each test rotates only the four UV pairs in the second
+draw and compares both complete RGBA8 images against the CPU model and native D3D12.
+
+`d3d12_indexed_draw` binds R16_UINT and R32_UINT index views with nonzero byte offsets, starts partway
+through each view and adds a signed base vertex. The command list snapshots the index view per draw.
+Replay resolves the live buffer and requested range before recording a Vulkan indexed draw.
+Indexed fetch from a strided vertex view requires enabled `robustBufferAccess2` because
+the final vertex addresses are determined by GPU index data. The test
+compares two different triangles and a zero-instance clear against native D3D12 on the same adapter.
+
 Known gaps: buffer and constant-buffer views (UAV clears read the descriptor bytes, so they do not wait on view
-creation), root signatures, PSOs, draws, typeless volume RTVs,
-placed resources, `GetGPUVirtualAddress` (the shared buffer arena), depth-stencil resolves,
+creation), root descriptors and tables, static samplers, multi-attribute input layouts,
+primitive strips and index strip cuts, graphics state beyond the subset above, typeless volume RTVs,
+placed resources, the shared buffer arena for shader-addressed loads, depth-stencil resolves,
 1D textures and the swapchain;
 default-heap buffers are not zero-filled yet; a fence cannot be signalled to a lower value (Vulkan timelines only
 increase; such a signal is reported and dropped); the GCL8
-front/back stencil references are recorded but not applied, because there is no pipeline or draw path for them to
-affect.
+front/back stencil references are recorded and await a graphics pipeline that enables stencil.
 
 Build `runtime/` (Vulkan SDK and Python 3 on `PATH`) and run `ctest --test-dir <build> --output-on-failure` for the
 CPU tests:
@@ -448,8 +548,8 @@ and any validation error fails them.
   be refused (an address past a binding or in none, no `vkCmdUpdateBuffer`, a copy or dependent range past its
   buffer, an unknown dependent resource, a subresource the resource does not have, and an explicit discard count of
   `UINT_MAX`, which is a range and not the whole resource).
-- `d3d12_vulkan_device_test` also runs both atomic copies and the discards through COM, and checks that
-  `WriteBufferImmediate` is refused at execution while no buffer has a GPU virtual address on `main`.
+- `d3d12_vulkan_device_test` also runs both atomic copies and the discards through COM. It checks the bytes
+  written at a live buffer address plus an offset, and refusal of an unassigned address.
 - `vk_bindless_test` (run by `runtime/test/shaders/check.py` and `scripts/run_gpu_tests.py`): the translator's
   own lookup against the table and the set. `ps_tex.asm`, a hand-written RDNA2 pixel shader built by `build.py`,
   loads a T# and an S# from a descriptor table and samples. The test draws the gradient with the T# at the fourth
@@ -818,13 +918,12 @@ bits 25/26 plus table-load and high-dword-truncation flags).
 
 ### 3.6 Shader identity, PSOs and feature selection
 
-A D3D12 PSO carries DXBC containers, not SPIR-V. The layer identifies a shader by hashing the **FSSM payload** (the
-native RDNA2 program inside the container) and looking it up in a build-time table keyed by `(stage, hash)`. The
-build emits that hash for every translation; the runtime extracts the FSSM chunk from the DXBC container the same
-way `tools/fssm_unpack.py` does. The current `spirv/index.json` is keyed by carve name, which the runtime may not
-have; add the content hash to the index.
+The graphics PSO lookup hashes the bytes supplied by its caller. The offline build joins the carve and
+translation indexes by name and writes exact DXBC and selected FSSM identities to `spirv/lookup.tsv`.
+The runtime therefore needs neither a carve name nor a decompression step when creating the PSO.
+Alternate wrappers and other shader stages need separate coverage.
 
-Pipeline creation:
+Pipeline creation beyond the current VS/PS subset is designed as follows.
 
 - `D3D12_GRAPHICS_PIPELINE_STATE_DESC` and the `D3D12_PIPELINE_STATE_STREAM_DESC` subobjects are both supported.
   Parse the stream subobjects in order; unknown types are a hard error with the type number logged.
@@ -912,7 +1011,8 @@ The trace will enumerate them.
   `18`–`21` (D3D-86; leaving `OPTIONS1` to #745, `OPTIONS6`/`10` to #469, `OPTIONS8` to #715, and `OPTIONS12` to
   #693):
   - `OPTIONS4` reports `MSAA64KBAlignedTextureSupported = TRUE` (implemented in `GetResourceAllocationInfo`);
-  - `OPTIONS19` maps `SupportedSampleCountsWithNoOutputs` from `framebufferNoAttachmentsSampleCounts`, ties
+  - `OPTIONS19` reports the [single-sample fallback for `SupportedSampleCountsWithNoOutputs`](https://microsoft.github.io/DirectX-Specs/d3d/VulkanOn12.html#sample-frequency-msaa-with-no-render-targets-bound)
+    until the graphics PSO and draw path support sample-frequency shading without attachments. It ties
     `AnisoFilterWithPointMipSupported` to `VulkanDeviceInfo::sampler_anisotropy`, and reports the baseline heap
     limits (`2048` samplers, `1000000` views);
   - `OPTIONS21` reports baseline `D3D12_EXECUTE_INDIRECT_TIER_1_0`, and unimplemented features/tiers (`DepthBounds`,
@@ -920,7 +1020,7 @@ The trace will enumerate them.
     feedback, wave MMA, work graphs, GPU upload heaps) stay `FALSE`/`NOT_SUPPORTED`/`TIER_0`. Checked live against
     the host D3D12 runtime on the same adapter (`NVIDIA GeForce RTX 5080`, driver `616.56`, Windows 11): 15/15 feature
     queries compared with `0` mismatches (`MSAA64KBAlignedTextureSupported = TRUE`,
-    `SupportedSampleCountsWithNoOutputs = 0x1f`, `RECITY_VK_VALIDATION=1` with `0` validation errors).
+    `RECITY_VK_VALIDATION=1` with `0` validation errors; the run predates the single-sample reporting change).
 - `D3D12_FEATURE_FORMAT_SUPPORT`: map to `vkGetPhysicalDeviceFormatProperties`; multisample render-target
   and resolve bits also require the format's image-usage/sample-count query to succeed.
 - `D3D12_FEATURE_FORMAT_INFO`: report the DXGI plane count independently of Vulkan texture support. Both
@@ -1063,9 +1163,9 @@ The trace will enumerate them.
   Partial resolve regions need a shader or a region copy.
 - `WriteBufferImmediate` (D3D-26) → `vkCmdUpdateBuffer` of 4 bytes. The address is resolved when the list is
   executed, through `ReplayFunctions::buffer_at`: the buffer whose `ResourceBinding::va` range holds it, at
-  `buffer_offset + (address - va)`. These are the same fields and lookup as #291's arena, and the device fills
-  `va` once `GetGPUVirtualAddress` lands (#157/#291); until then, a list with an immediate write is refused as
-  `unresolved_resource`. `DEFAULT` adds no barrier: it is ordered like any copy, by the application's barriers.
+  `buffer_offset + (address - va)`. A committed buffer has a unique 64 KiB-aligned virtual address returned
+  by `GetGPUVirtualAddress`. CPU-side replay resolves it to the buffer and offset. A range outside a live
+  buffer returns `unresolved_resource`. `DEFAULT` adds no barrier and is ordered by the application's barriers.
   `MARKER_OUT` waits for every earlier command to finish and sees its writes (`ALL_COMMANDS`/`MEMORY_WRITE` →
   `TRANSFER`/`TRANSFER_WRITE`). `MARKER_IN` only needs earlier commands to have started. Vulkan cannot express
   that, because `TOP_OF_PIPE` in a first synchronisation scope is no stage at all, so it gets an execution-only

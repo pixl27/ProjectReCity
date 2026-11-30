@@ -76,6 +76,7 @@ class ShaderStageResumeTest(unittest.TestCase):
         self.dxbc = os.path.join(self.work, "shaders", "dxbc")
         self.spirv = os.path.join(self.work, "shaders", "spirv")
         self.ran = []
+        self.lookup_runs = 0
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -86,6 +87,10 @@ class ShaderStageResumeTest(unittest.TestCase):
         open(p, "w").close()
 
     def fake_py(self, tool, *args):
+        if tool == "shader_lookup.py":
+            self.lookup_runs += 1
+            self.touch(self.spirv, "lookup.tsv")
+            return
         self.ran.append(tool)
         if tool == "shader_carve.py":
             self.touch(self.dxbc, "index.json")
@@ -111,6 +116,22 @@ class ShaderStageResumeTest(unittest.TestCase):
     def test_fresh_folder_runs_every_step_then_nothing(self):
         self.assertEqual(self.run_stage(), ["shader_carve.py", "fssm_unpack.py", "shader_disasm.py", "translate"])
         self.assertEqual(self.run_stage(), [])
+        self.assertEqual(self.lookup_runs, 1)
+
+    def test_lookup_can_be_added_to_a_completed_translation(self):
+        self.run_stage()
+        os.remove(os.path.join(self.spirv, "lookup.tsv"))
+        self.assertEqual(self.run_stage(), [])
+        self.assertEqual(self.lookup_runs, 2)
+
+    def test_lookup_producer_change_refreshes_only_the_lookup(self):
+        tools = self.copy_tools()
+        self.run_stage()
+        lookup = os.path.join(self.spirv, "lookup.tsv")
+        newer = os.stat(lookup).st_mtime_ns + 1_000_000_000
+        os.utime(os.path.join(tools, "shader_lookup.py"), ns=(newer, newer))
+        self.assertEqual(self.run_stage(), [])
+        self.assertEqual(self.lookup_runs, 2)
 
     def test_unpack_stopped_after_creating_fssm_folder_runs_again(self):
         self.touch(self.dxbc, "index.json")
@@ -148,6 +169,7 @@ class ShaderStageResumeTest(unittest.TestCase):
         self.run_stage()
         os.remove(os.path.join(self.dxbc, "fssm_index.json"))
         self.assertEqual(self.run_stage(), ["fssm_unpack.py", "shader_disasm.py", "translate"])
+        self.assertEqual(self.lookup_runs, 2)
 
     def test_legacy_folder_keeps_its_disassembly_and_refreshes_translation_once(self):
         self.touch(self.dxbc, "index.json")
@@ -261,7 +283,7 @@ class ShaderStageResumeTest(unittest.TestCase):
     def copy_tools(self):
         tools = os.path.join(self.work, "tools")
         os.makedirs(tools)
-        for name in make_game.TRANSLATION_SOURCES + ("shader_disasm.py",):
+        for name in make_game.TRANSLATION_SOURCES + ("shader_disasm.py", "shader_lookup.py", "fssm_unpack.py"):
             shutil.copy(os.path.join(make_game.TOOLS, name), tools)
         patch = mock.patch.object(make_game, "TOOLS", tools)
         patch.start()

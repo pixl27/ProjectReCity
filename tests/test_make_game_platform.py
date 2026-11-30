@@ -4,20 +4,31 @@
 
 No game data: stage selection uses mocks, and the packaging and discovery tests create synthetic files.
 """
+import hashlib
 import io
+import json
 import os
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import make_game  # noqa: E402
+from test_fssm_unpack import make_dxbc, make_fssm, make_xbch, make_xdat_list  # noqa: E402
+from tools.shader_lookup import write_lookup  # noqa: E402
 
 STAGE_FUNCS = ("shaders", "assets", "runtime", "pipelines")
+
+
+def make_xbox_dxbc(*payloads):
+    entries = [(0x0D, make_xbch(fssm, flags_crc=3)) for fssm in payloads]
+    return make_dxbc([(b"DXIL", make_xdat_list(entries, pre_padding=b"\x66\x00\x01\x00"))])
 
 
 class DefaultStagesTest(unittest.TestCase):
@@ -118,12 +129,13 @@ class RuntimePackagingTest(unittest.TestCase):
         with open(os.path.join(self.build, name), "wb") as f:
             f.write(contents)
 
-    def package(self):
+    def package(self, work=None):
+        run = make_game.run
         with mock.patch.object(make_game.os, "name", "nt"), \
                 mock.patch.object(make_game, "ROOT", self.root), \
-                mock.patch.object(make_game, "run"), \
+                mock.patch.object(make_game, "run", side_effect=lambda args: run(args) if args[0] != "powershell" else None), \
                 mock.patch.object(make_game, "log"):
-            make_game.runtime(self.game, self.out, {"expected_exe": "game.exe"})
+            make_game.runtime(self.game, self.out, {"expected_exe": "game.exe"}, work=work)
 
     def test_runtime_copies_executable_and_tls_host_together(self):
         self.write_artifact("gta6rt_tls_host.dll", b"TLS host")
@@ -136,6 +148,80 @@ class RuntimePackagingTest(unittest.TestCase):
             self.assertEqual(f.read(), b"TLS host")
         with open(os.path.join(self.out, "game_path.txt"), encoding="utf-8") as f:
             self.assertEqual(f.read(), self.game)
+
+    def shader_work(self, original, fssm=None, expected=None):
+        work = Path(self.root) / "shader work \N{CYRILLIC CAPITAL LETTER YA}"
+        dxbc = work / "shaders" / "dxbc"
+        spirv = work / "shaders" / "spirv"
+        (dxbc / "fssm").mkdir(parents=True)
+        spirv.mkdir()
+        (dxbc / "vs_demo.dxbc").write_bytes(original)
+        if fssm is not None:
+            (dxbc / "fssm" / "vs_demo.fssm").write_bytes(fssm)
+        (dxbc / "index.json").write_text(json.dumps([
+            {"file": "vs_demo.dxbc", "stage": "vs"},
+            {"file": "ps_untranslated.dxbc", "stage": "ps"},
+        ]), encoding="utf-8")
+        (spirv / "vs_demo.spv").write_bytes(b"synthetic module")
+        metadata = {"stage": "vs"}
+        if expected is not None:
+            metadata["fssm_sha256"] = hashlib.sha256(expected).hexdigest()
+        (spirv / "index.json").write_text(json.dumps({"vs_demo": metadata}), encoding="utf-8")
+        return work, dxbc, spirv
+
+    def test_runtime_packages_shader_lookup_from_existing_work(self):
+        self.write_artifact("gta6rt_tls_host.dll", b"TLS host")
+        fssm = make_fssm()
+        original = make_xbox_dxbc(fssm, make_fssm(pad_to=0x240))
+        work, _, spirv = self.shader_work(original, fssm, expected=fssm)
+
+        self.package(str(work))
+
+        path = (Path(self.out) / "shader_path.txt").read_text(encoding="utf-8").removesuffix("\n")
+        self.assertEqual(path, os.path.relpath(spirv, self.out))
+        lookup = (spirv / "lookup.tsv").read_text(encoding="utf-8").splitlines()
+        self.assertCountEqual(lookup, [
+            f"vs\t{hashlib.sha256(data).hexdigest()}\t{len(data)}\tvs_demo.spv" for data in (original, fssm)
+        ])
+        self.assertFalse((Path(self.out) / "shaders").exists())
+
+    def test_lookup_rejects_a_replaced_dxbc_with_a_legacy_sidecar(self):
+        fssm = make_fssm()
+        _, dxbc, spirv = self.shader_work(make_xbox_dxbc(fssm), fssm)
+        self.assertEqual(write_lookup(dxbc, spirv), 2)
+        lookup = spirv / "lookup.tsv"
+        published = lookup.read_bytes()
+        (dxbc / "vs_demo.dxbc").write_bytes(make_xbox_dxbc(make_fssm(pad_to=0x240)))
+
+        with self.assertRaisesRegex(ValueError, "does not contain the FSSM selected for translation"):
+            write_lookup(dxbc, spirv)
+        self.assertEqual(lookup.read_bytes(), published)
+
+    def test_lookup_checks_embedded_payload_against_hash_without_a_sidecar(self):
+        fssm = make_fssm()
+        original = make_xbox_dxbc(fssm)
+        _, dxbc, spirv = self.shader_work(original, expected=fssm)
+
+        self.assertEqual(write_lookup(dxbc, spirv), 1)
+        self.assertEqual((spirv / "lookup.tsv").read_text(encoding="utf-8"),
+                         f"vs\t{hashlib.sha256(original).hexdigest()}\t{len(original)}\tvs_demo.spv\n")
+        (dxbc / "vs_demo.dxbc").write_bytes(make_xbox_dxbc(make_fssm(pad_to=0x240)))
+        with self.assertRaisesRegex(ValueError, "does not contain the FSSM selected for translation"):
+            write_lookup(dxbc, spirv)
+
+    def test_lookup_accepts_standalone_dxbc_without_an_extraction(self):
+        original = make_dxbc([(b"SHEX", b"\x50\x00\x01\x00\x02\x00\x00\x00")])
+        _, dxbc, spirv = self.shader_work(original)
+
+        self.assertEqual(write_lookup(dxbc, spirv), 1)
+        (dxbc / "fssm_index.json").write_text("[{\"name\": \"vs_demo\"}]", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "cannot be verified without its sidecar or hash"):
+            write_lookup(dxbc, spirv)
+
+    def test_runtime_can_be_packaged_before_shader_translation(self):
+        self.write_artifact("gta6rt_tls_host.dll", b"TLS host")
+        self.package(os.path.join(self.root, "unfinished-work"))
+        self.assertFalse((Path(self.out) / "shader_path.txt").exists())
 
     def test_runtime_rejects_missing_tls_host_before_copying(self):
         err = io.StringIO()

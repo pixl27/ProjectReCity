@@ -53,12 +53,17 @@ def shader_source(name):
     return "vs_clip" if name in CLIP_CASES else name
 
 
-def clip_container():
-    # One OSG1 element: stream 0, SV_ClipDistance0.xy, float, logical register 2.
-    name = b"SV_ClipDistance\0"
-    payload = struct.pack("<8I2B6x", 1, 8, 0, 40, 0, 2, 3, 2, 3, 0) + name
+def float2_signature(chunk, *elements):
+    # ISG1/OSG1 store 32-byte parameter records followed by the semantic names.
+    records = bytearray(struct.pack("<2I", len(elements), 8))
+    names = bytearray()
+    for semantic, system_value, register, used_mask in elements:
+        offset = 8 + 32 * len(elements) + len(names)
+        records.extend(struct.pack("<6I2B6x", 0, offset, 0, system_value, 3, register, 3, used_mask))
+        names.extend(semantic + b"\0")
+    payload = records + names
     return (b"DXBC" + bytes(16) + struct.pack("<4I", 1, 44 + len(payload), 1, 36)
-            + b"OSG1" + struct.pack("<I", len(payload)) + payload)
+            + chunk + struct.pack("<I", len(payload)) + payload)
 
 
 def translate_tests(work, names):
@@ -85,7 +90,13 @@ def translate_tests(work, names):
         if n.startswith("cs_"):
             (fssm / (n + ".fssm")).write_bytes(compute_header(asm_path))
         elif n in CLIP_CASES and n != "vs_clip_undeclared":
-            (work / (n + ".dxbc")).write_bytes(clip_container())
+            (work / (n + ".dxbc")).write_bytes(float2_signature(b"OSG1", (b"SV_ClipDistance", 2, 2, 0)))
+        elif n in ("vs_vertex_buffer", "vs_textured_quad"):
+            (work / (n + ".dxbc")).write_bytes(float2_signature(b"ISG1", (b"POSITION", 0, 0, 3)))
+        elif n in ("vs_vertex_uv", "vs_uv_first"):
+            first, second = (b"TEXCOORD", b"POSITION") if n == "vs_uv_first" else (b"POSITION", b"TEXCOORD")
+            (work / (n + ".dxbc")).write_bytes(float2_signature(
+                b"ISG1", (first, 0, 0, 3), (second, 0, 1, 3)))
         else:
             (work / (n + ".dxbc")).write_bytes(bytes(32))  # chunk count 0
     cmd = [sys.executable, "-I", TRANSLATOR, disasm, "--out", spirv]
