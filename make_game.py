@@ -596,14 +596,25 @@ def assets(game: str, work: str, wav: bool, jobs: int) -> None:
     pools = []
     for root, _, files in os.walk(game):
         pools += [os.path.join(root, f) for f in files if f.lower().endswith(".ttpf")]
+    history = os.environ.get("RECITY_BCPACK_HISTORY")
     for p in sorted(pools, key=os.path.getsize):
         name = os.path.splitext(os.path.basename(p))[0]
         parts = os.path.relpath(p, game).replace("\\", "/").split("/")
         dest = os.path.join(out, "ttpf_pack", parts[1]) if parts[0] == "pack" else os.path.join(out, "ttpf")
-        if os.path.isfile(os.path.join(dest, name, "manifest.json")):
+        manifest = os.path.join(dest, name, "manifest.json")
+        try:
+            with open(manifest, encoding="utf-8-sig") as f:
+                complete = json.load(f).get("TtpfExportVersion") == 3
+        except (FileNotFoundError, json.JSONDecodeError):
+            complete = False
+        # An explicit table may have changed since a previous successful export.
+        if complete and not history:
             continue
         log(f"assets: texture pool {os.path.relpath(p, game)}")
-        run([get_exporter(work), "ttpf", p, dest])
+        command = [get_exporter(work), "ttpf", p, dest]
+        if history:
+            command.extend(["--history", history])
+        run(command, env={**os.environ, "RECITY_PYTHON": sys.executable})
     if not os.path.isfile(os.path.join(out, "audio", "audio_manifest.json")):
         log("assets: audio banks")
         run([get_exporter(work), "audio", os.path.join(game, "audio.rpf"), out])

@@ -130,8 +130,8 @@ def solid_chain(layout, fmt=71, color_fn=None):
     return out
 
 
-def write_rds5_pool(path, records, chunks):
-    """Write a synthetic RDS5/ETPF pool with one or more zlib-compressed chunks."""
+def write_rds5_pool(path, records, chunks, codec=8):
+    """Write a synthetic RDS5/ETPF pool with raw or zlib chunks."""
     count = len(chunks) + 2
     table_end = 24 + (count - 1) * 8
     etpf = ttpf.align(table_end, 256)
@@ -145,9 +145,9 @@ def write_rds5_pool(path, records, chunks):
     packed_chunks = []
     for raw in chunks:
         assert len(raw) % 4096 == 0 and len(raw) > 0
-        packed_payload = zlib.compress(raw, 9)
+        packed_payload = zlib.compress(raw, 9) if codec == 8 else raw
         pad = (-len(packed_payload)) % 256
-        entries.append((source // 256) | (8 << 26) | ((virt // 4096) << 30) | (pad << 52))
+        entries.append((source // 256) | (codec << 26) | ((virt // 4096) << 30) | (pad << 52))
         packed_chunks.append((source, packed_payload))
         source += len(packed_payload) + pad
         virt += len(raw)
@@ -227,6 +227,68 @@ def build_pool(path, width=256, height=256, mips=7, non_tail=1, fmt=71, mode=4,
     with open(path, "wb") as f:
         f.write(blob)
     return layout
+
+
+class Rgba16PoolTest(unittest.TestCase):
+    # SHA-256 of the full zero-padded tiled allocations written coordinate by
+    # coordinate by AMD PAL AddrLib at c5e800072a32 (Navi21, 64 bpp).
+    profiles = (
+        (4, 4, 1, 2, "bf8870e8cea9ef7d204be2c07d79f890dd37a17c712c6b8c8085fbb19cff9eaf"),
+        (8, 4, 4, 2, "b638aa92aac0f73468bec4ba382ea8e975d0bc9e39f324abaa9e7016690325ab"),
+        (128, 4, 8, 0, "0a35adc35b48af816a6327fa36538856147329f688edb8170cf5dd3e94891e5a"),
+        (67, 35, 7, 2, "d7806dc3d78c8227a96fc473c28fc830b048f01784654563cfb75560a1552b0d"),
+        (129, 67, 8, 0, "b72837afcd29eb5f3c0b128ddf1918e9aeef2f7ab67b53dea0e1ba3590cbccbb"),
+    )
+
+    def test_odd_mip_chains_match_addrlib(self):
+        import hashlib
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            for width, height, levels, mode, digest in self.profiles:
+                layout = ttpf.surface_layout(width, height, 11, levels, ttpf.tile_bytes(mode))
+                tiled = bytearray(layout["size"])
+                payload = bytearray()
+                for level, mip in enumerate(layout["mips"]):
+                    linear = bytearray()
+                    for y in range(max(1, height >> level)):
+                        for x in range(max(1, width >> level)):
+                            value = 0x1235 + 109 * x + 2657 * y + 7919 * level
+                            linear += struct.pack("<4H", *((value + 17401 * c) & 0xffff for c in range(4)))
+                    retile_to(layout, mip, linear, tiled)
+                    payload.extend(linear)
+                self.assertEqual(hashlib.sha256(tiled).hexdigest(), digest)
+                header = bytearray(148)
+                header[:4] = b"DDS "
+                struct.pack_into("<7I", header, 4, 124, 0x2100f, height, width, width * 8, 0, levels)
+                struct.pack_into("<II4s", header, 76, 32, 4, b"DX10")
+                struct.pack_into("<I", header, 108, 0x401008 if levels > 1 else 0x1000)
+                struct.pack_into("<5I", header, 128, 11, 3, 0, 1, 0)
+                record = pack_etpf_record(width, height, levels, 0, 11, 1, 1, mode, 4096)
+                for codec in (0, 8):
+                    with self.subTest(mode=mode, codec=codec):
+                        path = folder / f"rgba16-{width}-{mode}-{codec}.ttpf"
+                        out = path.with_suffix(".dds")
+                        write_rds5_pool(path, [record], [tiled], codec=codec)
+                        pool = ttpf.Pool(path)
+                        try:
+                            self.assertEqual(ttpf.export(pool, 0, out), 0)
+                        finally:
+                            pool.close()
+                        self.assertEqual(out.read_bytes(), header + payload)
+
+    def test_unverified_auxiliary_descriptor_is_refused(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "aux.ttpf"
+            record = pack_etpf_record(8, 8, 1, 0, 11, 1, 1, 2, 4096, meta=1)
+            write_rds5_pool(path, [record], [bytes(4096)])
+            pool = ttpf.Pool(path)
+            try:
+                self.assertEqual(ttpf.export(pool, 0, path.with_suffix(".dds")), 2)
+                self.assertFalse(path.with_suffix(".dds").exists())
+            finally:
+                pool.close()
 
 
 class TileModeTest(unittest.TestCase):
@@ -504,15 +566,14 @@ class SyntheticPoolTest(unittest.TestCase):
     def test_scan_buckets_an_unknown_element_size(self):
         path = os.path.join(self.tmp.name, "unknown-format.ttpf")
         build_pool(path, meta=0x599)
-        # Rewrite the 7-bit format field to DXGI 11 (R16G16B16A16_UNORM, intentionally
-        # unmapped in ELEMENT_BYTES). The scan rejects the record before reading texture data.
+        # DXGI_FORMAT_UNKNOWN has no element size.
         etpf = ttpf.align(24 + 2 * 8, 256)
         at = etpf + 16 + 4
         with open(path, "r+b") as f:
             f.seek(at)
             b = struct.unpack("<I", f.read(4))[0]
             f.seek(at)
-            f.write(struct.pack("<I", (b & ~(0x7F << 3)) | (11 << 3)))
+            f.write(struct.pack("<I", b & ~(0x7F << 3)))
         out = os.path.join(self.tmp.name, "scan4.json")
         import io
         from contextlib import redirect_stdout
@@ -520,7 +581,7 @@ class SyntheticPoolTest(unittest.TestCase):
             ttpf.scan_pools([path], out)
         with open(out, encoding="utf-8") as f:
             total = json.load(f)["total"]
-        self.assertEqual(total["format11"], 1)
+        self.assertEqual(total["format11"], 0)
         self.assertEqual(total["whitelist_gated"], 1)
         self.assertEqual(total["gated_layout_ok"], 0)
         self.assertEqual(total["gated_no_layout"], 1)

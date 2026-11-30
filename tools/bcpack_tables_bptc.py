@@ -140,37 +140,39 @@ def _bc7_static():
     return _BC7_STATIC_CACHE
 
 
-def _read_history_section(history, codec_key, marker_key):
+def _read_history_section(history, codec_key, *marker_keys):
     """Resolve `history` (None, dict, JSON file, or directory) for one codec."""
     if history is None:
         return None
     if isinstance(history, dict):
-        if codec_key in history:
-            return history[codec_key]
-        return history if marker_key in history else None
-    path = os.fspath(history)
-    if os.path.isdir(path):
-        candidate = os.path.join(path, f"{codec_key}.json")
-        if not os.path.isfile(candidate):
-            return None
-        path = candidate
-    abspath = os.path.abspath(path)
-    mtime = os.path.getmtime(abspath)
-    cached = _FILE_CACHE.get(abspath)
-    if cached is not None and cached[0] == mtime:
-        data = cached[1]
+        data = history
     else:
-        with open(abspath, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        if not isinstance(data, dict):
-            raise ValueError(f"{path}: expected a JSON object")
-        _FILE_CACHE[abspath] = (mtime, data)
+        path = os.fspath(history)
+        if os.path.isdir(path):
+            candidate = os.path.join(path, f"{codec_key}.json")
+            if not os.path.isfile(candidate):
+                return None
+            path = candidate
+        abspath = os.path.abspath(path)
+        mtime = os.path.getmtime(abspath)
+        cached = _FILE_CACHE.get(abspath)
+        if cached is not None and cached[0] == mtime:
+            data = cached[1]
+        else:
+            with open(abspath, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                raise ValueError(f"{path}: expected a JSON object")
+            _FILE_CACHE[abspath] = (mtime, data)
     if codec_key in data:
-        return data[codec_key]
-    return data if marker_key in data else None
+        section = data[codec_key]
+        if not isinstance(section, dict):
+            raise ValueError(f"{codec_key}: expected a JSON object")
+        return section
+    return data if any(key in data for key in marker_keys) else None
 
 
-def _iter_entries(obj, count=256):
+def _iter_entries(obj, count=256, *, include_null=False):
     """Yield `(index, value)` pairs from a 256-list or sparse `{index: value}` dict."""
     if obj is None:
         return
@@ -178,15 +180,28 @@ def _iter_entries(obj, count=256):
         if len(obj) != count:
             raise ValueError(f"expected {count} entries, got {len(obj)}")
         for i, v in enumerate(obj):
-            yield i, v
+            if v is not None or include_null:
+                yield i, v
     elif isinstance(obj, dict):
         for k, v in obj.items():
             i = int(k)
             if not 0 <= i < count:
                 raise ValueError(f"history entry index {i} outside 0..{count - 1}")
-            yield i, v
+            if v is not None or include_null:
+                yield i, v
     else:
         raise ValueError("history table must be a 256-element list or index-keyed dict")
+
+
+def _is_integer_row(val, length):
+    return isinstance(val, (list, tuple)) and len(val) == length and all(type(v) is int for v in val)
+
+
+def _is_bc6h_endpoint(channels, limits):
+    return isinstance(channels, (list, tuple)) and len(channels) == 3 and all(
+        _is_integer_row(ch, 4) and all(0 <= v <= limit for v, limit in zip(ch, limits))
+        for ch in channels
+    )
 
 
 def _flatten_bc7_entry(val, expected_len):
@@ -198,42 +213,85 @@ def _flatten_bc7_entry(val, expected_len):
             for item in x:
                 _walk(item)
         else:
-            out.append(int(x))
+            out.append(x)
 
     _walk(val)
-    if len(out) != expected_len:
-        raise ValueError(f"expected {expected_len} integers in BC7 history entry, got {len(out)}")
-    return tuple(out)
+    if _is_integer_row(out, expected_len):
+        return tuple(out)
 
 
-def load_bc6h(history=None):
+def _load_bc7_history(sec, value_key, depth_key, confirmed_key, empty, max_depth):
+    values = list(empty)
+    bits = list(empty)
+    confirmed = list(empty)
+    supplied = set()
+    width = len(empty[0])
+    max_value = (1 << max_depth) - 1
+    for i, value in _iter_entries(sec.get(value_key)):
+        row = _flatten_bc7_entry(value, width)
+        if row is not None and all(0 <= v <= max_value for v in row):
+            values[i] = row
+            supplied.add(i)
+    # Depths describe supplied values. Invalid depths leave the component unknown.
+    for key, depths in ((depth_key, bits), (confirmed_key, confirmed)):
+        for i, value in _iter_entries(sec.get(key)):
+            if i in supplied:
+                row = _flatten_bc7_entry(value, width)
+                if row is not None:
+                    depths[i] = tuple(d if 0 <= d <= max_depth else 0 for d in row)
+    return values, bits, confirmed
+
+
+def load_bc6h(history=None, *, include_endpoint_bits=False):
     """Return `(endpoint_history, index_history, endpoint_class, index_class)`.
 
     With `history=None`, returns empty/unknown tables (class `0` for all 256
     entries) so self-contained BC6H chunks still decode strictly without any
     external file. When `history` is a local JSON file, directory containing
     `bc6h.json`, or dict, populates the BC6H initial history tables from it.
+    With `include_endpoint_bits=True`, append a dict of explicitly confirmed
+    leading-bit counts by endpoint slot.
     """
-    sec = _read_history_section(history, "bc6h", "endpointHistory")
+    sec = _read_history_section(history, "bc6h", "endpointHistory", "indexHistory")
     if sec is None:
-        return _EMPTY_BC6H_EH, _EMPTY_BC6H_IH, _EMPTY_BC6H_CLS, _EMPTY_BC6H_CLS
+        result = _EMPTY_BC6H_EH, _EMPTY_BC6H_IH, _EMPTY_BC6H_CLS, _EMPTY_BC6H_CLS
+        return (*result, {}) if include_endpoint_bits else result
     eh = list(_EMPTY_BC6H_EH)
     ih = list(_EMPTY_BC6H_IH)
     ec = list(_EMPTY_BC6H_CLS)
     ic = list(_EMPTY_BC6H_CLS)
+    endpoints = set()
+    indices = set()
+    # BC6H stores left-aligned endpoint predictors with widths 16, 10, 6 and 6.
+    widths = (16, 10, 6, 6)
+    endpoint_max = tuple((1 << width) - 1 for width in widths)
     for i, channels in _iter_entries(sec.get("endpointHistory")):
-        if len(channels) != 3 or any(len(ch) != 4 for ch in channels):
-            raise ValueError(f"BC6H endpointHistory[{i}] must be 3x4 integers")
-        eh[i] = tuple(tuple(int(v) for v in ch) for ch in channels)
+        if _is_bc6h_endpoint(channels, endpoint_max):
+            eh[i] = tuple(tuple(ch) for ch in channels)
+            endpoints.add(i)
     for i, pixels in _iter_entries(sec.get("indexHistory")):
-        if len(pixels) != 16:
-            raise ValueError(f"BC6H indexHistory[{i}] must have 16 integers")
-        ih[i] = tuple(int(v) for v in pixels)
+        if _is_integer_row(pixels, 16) and all(0 <= v <= 0xF for v in pixels):
+            ih[i] = tuple(pixels)
+            indices.add(i)
+    # A class without a matching value cannot make an empty slot known.
     for i, cls in _iter_entries(sec.get("endpointClass")):
-        ec[i] = int(cls)
+        if i in endpoints and type(cls) is int and 0 <= cls <= 3:
+            ec[i] = cls
     for i, cls in _iter_entries(sec.get("indexClass")):
-        ic[i] = int(cls)
-    return tuple(eh), tuple(ih), tuple(ec), tuple(ic)
+        if i in indices and type(cls) is int and 0 <= cls <= 3:
+            ic[i] = cls
+    endpoint_bits = {}
+    for i, depth in _iter_entries(sec.get("endpointConfirmedBits"), include_null=True):
+        if i in endpoints:
+            if _is_bc6h_endpoint(depth, widths):
+                row = tuple(tuple(ch) for ch in depth)
+                endpoint_bits[i] = row
+                if ec[i] == 3 and row != (widths,) * 3:
+                    ec[i] = int(any(any(ch) for ch in row))
+            else:
+                ec[i] = 0
+    result = tuple(eh), tuple(ih), tuple(ec), tuple(ic)
+    return (*result, endpoint_bits) if include_endpoint_bits else result
 
 
 def load_bc7(history=None):
@@ -246,7 +304,7 @@ def load_bc7(history=None):
     history tables from it.
     """
     static = _bc7_static()
-    sec = _read_history_section(history, "bc7", "historyEndpoints")
+    sec = _read_history_section(history, "bc7", "historyEndpoints", "historyIndices")
     if sec is None:
         return {
             **static,
@@ -258,24 +316,12 @@ def load_bc7(history=None):
             "history_index_confirmed_bits": _EMPTY_BC7_IX,
             "last_resort": frozenset(),
         }
-    ep = list(_EMPTY_BC7_EP)
-    ep_b = list(_EMPTY_BC7_EP)
-    ep_cb = list(_EMPTY_BC7_EP)
-    ix = list(_EMPTY_BC7_IX)
-    ix_b = list(_EMPTY_BC7_IX)
-    ix_cb = list(_EMPTY_BC7_IX)
-    for i, v in _iter_entries(sec.get("historyEndpoints")):
-        ep[i] = _flatten_bc7_entry(v, 24)
-    for i, v in _iter_entries(sec.get("historyEndpointBits")):
-        ep_b[i] = _flatten_bc7_entry(v, 24)
-    for i, v in _iter_entries(sec.get("historyEndpointConfirmedBits")):
-        ep_cb[i] = _flatten_bc7_entry(v, 24)
-    for i, v in _iter_entries(sec.get("historyIndices")):
-        ix[i] = _flatten_bc7_entry(v, 32)
-    for i, v in _iter_entries(sec.get("historyIndexBits")):
-        ix_b[i] = _flatten_bc7_entry(v, 32)
-    for i, v in _iter_entries(sec.get("historyIndexConfirmedBits")):
-        ix_cb[i] = _flatten_bc7_entry(v, 32)
+    ep, ep_b, ep_cb = _load_bc7_history(
+        sec, "historyEndpoints", "historyEndpointBits", "historyEndpointConfirmedBits", _EMPTY_BC7_EP, 8
+    )
+    ix, ix_b, ix_cb = _load_bc7_history(
+        sec, "historyIndices", "historyIndexBits", "historyIndexConfirmedBits", _EMPTY_BC7_IX, 4
+    )
     # Mid-range fill for endpoints known to 0 < d < 8 leading bits.
     # Readers taking <= d bits shift the low bits away unchanged.
     for i in range(256):
@@ -287,12 +333,17 @@ def load_bc7(history=None):
                 for v, d in zip(row, depth)
             )
     last_resort = set()
-    for item in sec.get("historyEndpointLastResort") or ():
-        if len(item) == 4:
-            k, sub, e, c = (int(x) for x in item)
+    markers = sec.get("historyEndpointLastResort")
+    if markers is None:
+        markers = ()
+    if not isinstance(markers, (list, tuple)):
+        raise ValueError("historyEndpointLastResort must be an array of entries")
+    for item in markers:
+        if _is_integer_row(item, 4):
+            k, sub, e, c = item
             last_resort.add((k, sub * 8 + e * 4 + c))
-        elif len(item) == 2:
-            last_resort.add((int(item[0]), int(item[1])))
+        elif _is_integer_row(item, 2):
+            last_resort.add(tuple(item))
         else:
             raise ValueError("historyEndpointLastResort entries must have 2 or 4 integers")
     return {

@@ -19,11 +19,21 @@ field.
 stdlib-only BCPack decoder (`tools/bcpack.py`, `tools/bcpack_tables.py`,
 `tools/bcpack_tables_bptc.py`) now decodes the rANS entropy layer and rebuilds BC blocks
 for all six active modes (BC1, BC3, BC4, BC5, BC6H and BC7 — 100% of BCPack codecs in the
-corpus). Strict confirmed-history mode is the default; `--allow-provisional` enables the
-provisional and last-resort history entries, and `--history <path>` supplies locally
-calibrated BC6H/BC7 initial history JSON tables at run time (no fitted BC6H/BC7 history
-data is embedded in the repository). `rpf9dump`'s C# `TtpfReader` still uses the baseline
-zlib/raw path until ported.
+corpus). `rpf9dump ttpf <pool> <outdir>` uses the strict decoder for incomplete BC1, BC3,
+BC4, BC5, BC6H and BC7 chains. Self-contained chunks decode directly. For BC6H/BC7
+references to initial history, pass `--history <path>` after the output directory.
+The path can point to a combined JSON file or a directory containing `bc6h.json` and
+`bc7.json`. Only the tables referenced by the data are required. A missing or unconfirmed
+entry produces exit code 1 and a diagnostic naming the codec, the endpoint or index table
+and the slot. The manifest records the mip range actually written for each texture.
+Independent textures and available raw/zlib mips can still be exported. The standalone
+`ttpf_mips.py check` and `export` commands additionally accept `--allow-provisional`
+for research with provisional history.
+
+Set `RECITY_PYTHON` to the Python 3 executable for standalone use if needed. The
+`make_game.py` assets stage uses its own interpreter and refreshes older pool manifests.
+Set `RECITY_BCPACK_HISTORY` to supply a history path during that stage. With this override
+the stage rechecks pools so edits to the local tables take effect.
 
 The compact layout rule moves 206,661 2D textures into complete exports and 1,218 more into
 partial exports (`305,264` complete, `16,419` partial, `35,432` skipped under zlib/raw).
@@ -79,8 +89,8 @@ The compact row is not one thing:
   two-slice 2D arrays (`depth = 2`) with standard DXGI formats 28/71/83/98 (18 complete
   zlib/raw, 1 partial).
 
-The five format-11 records are 4×4, 8×4 or 128×4 `R16G16B16A16_UNORM`; the parser's
-element-size table has no 8-byte entry for format 11. The 678 records formerly skipped as
+The five format-11 records in this scan were 4×4, 8×4 or 128×4 `R16G16B16A16_UNORM`.
+Their retail payloads still need a direct check. The 678 records formerly skipped as
 array/volume descriptors (plus the 19 two-slice arrays above, 697 total) now have validated
 layouts in `tools/tex_headers.py` and `tools/ttpf_mips.py` (`docs/textures_arrays.md`).
 
@@ -264,9 +274,12 @@ What the layout change does to the 14,030:
 - The 1,223 BCPack skips are compact records whose every mip is BCPack; they were counted in
   the 14,030 before and are not part of the 33,507.
 
-The five DXGI 11 (`R16G16B16A16_UNORM`) records are a separate one-line gap: DXGI 11 is 8
-bytes per element, but the vendored element table has no entry. Their layout then matches,
-but uncompressed tiling is not validated, so they are not exported here.
+For raw/zlib 2D DXGI 11, `tools/ttpf_mips.py export` accepts plain descriptor modes 0
+and 2. Each texel contains four little-endian 16-bit channels. Tiled allocations keep their
+physical padding, while the DDS stores each level at its logical mip dimensions.
+Synthetic fixtures exercise the three recorded sizes and odd 67×35 and 129×67 chains.
+The tiled reference hashes come from AMD PAL AddrLib at `c5e800072a32`, using Navi21
+SW_4KB_S and SW_64KB_D. The five retail entries have not been re-exported.
 
 ### Sample validation
 
@@ -728,7 +741,12 @@ generated JSON file or directory (`bc6h.json` / `bc7.json`) is supplied at run t
 - **BC6H JSON schema (`bc6h.json` or `"bc6h"` key):** `endpointHistory` (256-list or
   index-keyed dict of `3×4` ints), `indexHistory` (16 ints), `endpointClass` and
   `indexClass` (`0` = unknown, `1` = fitted/provisional, `2` = last-resort, `3` =
-  confirmed).
+  confirmed). A calibration that establishes only part of an endpoint can supply
+  `endpointConfirmedBits` for that slot as three `[w, x, y, z]` rows, one per RGB
+  channel. Each count is the number of known leading bits in a 16-, 10-, 6- or 6-bit
+  field respectively. Explicit depths take precedence over the slot class. Strict
+  decoding checks the fields read by every external reference in its BC6H mode.
+  For example, mode 11 requires `[10, 10, 0, 0]` for each channel.
 - **BC7 JSON schema (`bc7.json` or `"bc7"` key):** `historyEndpoints`,
   `historyEndpointBits`, `historyEndpointConfirmedBits` (24 ints or `[3][2][4]`),
   `historyIndices`, `historyIndexBits`, `historyIndexConfirmedBits` (32 ints or `[2][16]`),
@@ -776,8 +794,8 @@ via `bcpack.decode_with_info`).
 2. **Decode BC6H/BC7 in `tools/ttpf_mips.py` `check`.** `tools/ttpf_mips.py` currently
    decodes BC1/3/4/5 pixels for the downsample check; adding BC6H/BC7 pixel decoders extends
    chain-error validation to those two formats.
-3. **Add DXGI 11 (`R16G16B16A16_UNORM`, 5 records) and validate 2D uncompressed tiling (formats
-   11, 28, 49, 56).** The 19 records formerly listed as DXGI 156/199/211/226 are resolved as
+3. **Check the five retail DXGI 11 records and validate 2D uncompressed tiling for
+   formats 28, 49 and 56.** The 19 records formerly listed as DXGI 156/199/211/226 are resolved as
    two-slice 2D arrays (`docs/textures_arrays.md`).
 4. **Generate local BCPack history tables from `<work>` (optional follow-up).** Add a local
    calibration script under `tools/` so players can derive `bc6h.json` / `bc7.json` (and, if

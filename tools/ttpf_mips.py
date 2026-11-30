@@ -46,6 +46,7 @@ import mmap
 import os
 import struct
 import sys
+import tempfile
 import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -60,11 +61,9 @@ MAX_OUTPUT = 256 * 1024 * 1024
 MAX_TEXTURES = 250_000
 ETPF_VERSION = 634
 
-# DXGI format -> element bytes, as RageTextureDecoder.ElementBytes. DXGI 11
-# (R16G16B16A16_UNORM) is 8 bytes but is left out here as well: its uncompressed
-# tiling has not been validated, so `scan` reports it as a format gap.
+# DXGI format -> element bytes, as RageTextureDecoder.ElementBytes.
 ELEMENT_BYTES = {
-    2: 16, 3: 16, 4: 16, 6: 12, 7: 12, 8: 12, 10: 8, 12: 8, 13: 8, 14: 8,
+    2: 16, 3: 16, 4: 16, 6: 12, 7: 12, 8: 12, 10: 8, 11: 8, 12: 8, 13: 8, 14: 8,
     16: 8, 17: 8, 18: 8, 24: 4, 25: 4, 26: 4, 28: 4, 29: 4, 30: 4, 31: 4, 32: 4,
     34: 4, 35: 4, 36: 4, 37: 4, 38: 4, 41: 4, 42: 4, 43: 4, 49: 2, 50: 2, 51: 2,
     52: 2, 54: 2, 56: 2, 57: 2, 58: 2, 59: 2, 61: 1, 62: 1, 63: 1, 64: 1, 65: 1,
@@ -202,8 +201,15 @@ def element_bytes(fmt):
 def surface_layout(width, height, fmt, mips, tile=4096):
     """AMD Gfx10 surface layout: standalone mips smallest-first, then one tail tile."""
     try:
-        return compact_surface_layout(width, height, mips, element_bytes(fmt),
-                                      4 if fmt in BC_FORMATS else 1, tile)
+        layout = compact_surface_layout(width, height, mips, element_bytes(fmt),
+                                        4 if fmt in BC_FORMATS else 1, tile)
+        if fmt == 11:
+            # Address calculations round up the allocation. DDS rows contain only
+            # logical texels, whose dimensions round down at each successive mip.
+            for mip in layout["mips"]:
+                mip["blocks_w"] = mip["pixels_w"]
+                mip["blocks_h"] = mip["pixels_h"]
+        return layout
     except ValueError as exc:
         raise LayoutError(str(exc)) from exc
 
@@ -633,7 +639,9 @@ def analyze(pool, index, *, allow_bcpack=True):
         return out
     span = pool.span(index, d["base"])
     out["allocation_span"] = span
-    allowed = ({0, 8} | bcpack.SUPPORTED_REBUILD_CODECS) if allow_bcpack else {0, 8}
+    allowed = {0, 8}
+    if allow_bcpack and d["format"] != 11:
+        allowed |= bcpack.SUPPORTED_REBUILD_CODECS
 
     if d["dimension"] == 1 and d["depth"] == 1:
         out["shape"] = "2d"
@@ -896,13 +904,13 @@ def scan_pools(paths, as_json=None, include_tuples=False):
                     eb = ELEMENT_BYTES.get(d["format"])
                     gated = not (d["mode"] in (4, 6, 36) and eb is not None and
                                  validated_compact(d, eb))
+                if d["format"] == 11:
+                    total["format11"] += 1
                 try:
                     layout = surface_layout(d["width"], d["height"], d["format"],
                                             d["mips"], tile_bytes(d["mode"]))
                 except LayoutError:
                     total["unsupported_format"] += 1
-                    if d["format"] == 11:
-                        total["format11"] += 1
                     if gated:
                         total["whitelist_gated"] += 1
                         total["gated_no_layout"] += 1
@@ -1298,9 +1306,8 @@ def dds_bytes(width, height, fmt, mips, linear, payload,
               depth=1, array_size=1, is_cube=False, is_volume=False):
     hdr = bytearray(128)
     hdr[0:4] = b"DDS "
-    flags = 0x1007 | (0x80000 if fmt in BC_FORMATS else 0x8)
-    if mips > 1:
-        flags |= 0x20000
+    # rpf9dump's DX10 writer explicitly declares the count even for a single mip.
+    flags = 0x21007 | (0x80000 if fmt in BC_FORMATS else 0x8)
     if is_volume:
         flags |= 0x800000
     caps = 0x1000
@@ -1323,86 +1330,94 @@ def dds_bytes(width, height, fmt, mips, linear, payload,
     return bytes(hdr) + struct.pack("<IIIII", fmt, dim, misc, dx10_array, 0) + payload
 
 
-def export(pool, index, out_path, mips=None, force=False, *, allow_provisional=False, history=None):
-    a = analyze(pool, index)
+def _encode_dds(pool, a, mips, *, allow_provisional, history):
     if "layout" not in a or "available" not in a:
-        print(f"texture {index}: {a.get('blocked', 'layout unavailable')}", file=sys.stderr)
-        return 2
+        raise LayoutError(a.get("blocked", "layout unavailable"))
     d = a["descriptor"]
     shape = a.get("shape", "2d")
-    if shape != "volume" and d["format"] not in BC_FORMATS:
-        print(f"texture {index}: format {d['format']} is uncompressed; this tool does not "
-              "validate uncompressed 2D tiling, so it will not write a DDS", file=sys.stderr)
-        return 2
+    rgba16 = (shape == "2d" and d["format"] == 11 and d["mode"] in (0, 2)
+              and not (d["meta"] or d["extra"]))
+    if shape != "volume" and d["format"] not in BC_FORMATS and not rgba16:
+        raise LayoutError(f"unvalidated uncompressed layout for format {d['format']}, "
+                          f"shape {shape}, mode {d['mode']}")
     if shape == "volume" and d["format"] not in VOLUME_FLOAT_FORMATS:
-        print(f"texture {index}: volume format {d['format']} is not validated for export",
-              file=sys.stderr)
-        return 2
+        raise LayoutError(f"volume format {d['format']} is not validated for export")
     if not a["full_chain"]:
-        print(f"texture {index}: not every source mip uses a supported codec "
-              "(zlib/raw/BCPack BC1/BC3/BC4/BC5/BC6H/BC7)", file=sys.stderr)
-        return 2
+        raise LayoutError("not every source mip uses a supported codec (zlib/raw/BCPack BC1/BC3/BC4/BC5/BC6H/BC7)")
     count = d["mips"] if mips is None else mips
     if count < 1 or count > d["mips"]:
-        print(f"texture {index}: --mips must be 1..{d['mips']}", file=sys.stderr)
-        return 2
+        raise LayoutError(f"--mips must be 1..{d['mips']}")
     layout = a["layout"]
     cache = {}
     bcpack_mode = "provisional" if allow_provisional else "strict"
     payload = bytearray()
-    try:
-        if shape == "volume":
-            tiled = pool.read_range(d["base"], layout["size"], cache,
-                                    bcpack_mode=bcpack_mode, bcpack_history=history)
-            payload += detile_volume(layout, tiled)
-        elif shape == "2d_array":
-            for s in range(d["depth"]):
-                for mip in layout["mips"][:count]:
-                    tiled = pool.read_range(d["base"] + mip["offset"] + s * mip["slice_stride"],
-                                            mip["region"], cache,
-                                            bcpack_mode=bcpack_mode, bcpack_history=history)
-                    payload += detile(layout, mip, tiled)
-        elif shape == "cubemap":
-            face_base = d["base"] + layout["data_offset"]
-            for face in range(6):
-                for mip in layout["mips"][:count]:
-                    tiled = pool.read_range(face_base + face * layout["face_size"] + mip["offset"],
-                                            mip["region"], cache,
-                                            bcpack_mode=bcpack_mode, bcpack_history=history)
-                    payload += detile(layout, mip, tiled)
-        else:
+    if shape == "volume":
+        tiled = pool.read_range(d["base"], layout["size"], cache,
+                                bcpack_mode=bcpack_mode, bcpack_history=history)
+        payload += detile_volume(layout, tiled)
+    elif shape == "2d_array":
+        for s in range(d["depth"]):
             for mip in layout["mips"][:count]:
-                tiled = pool.read_range(d["base"] + mip["offset"], mip["region"], cache,
+                tiled = pool.read_range(d["base"] + mip["offset"] + s * mip["slice_stride"],
+                                        mip["region"], cache,
                                         bcpack_mode=bcpack_mode, bcpack_history=history)
                 payload += detile(layout, mip, tiled)
-    except BcpackRequired as exc:
-        print(f"texture {index}: {exc}", file=sys.stderr)
-        return 2
-    except bcpack.BcpackProvisionalError as exc:
-        print(f"texture {index}: provisional BCPack history required ({exc}); "
-              "pass --allow-provisional", file=sys.stderr)
-        return 2
-    except (OSError, ValueError) as exc:
-        print(f"texture {index}: {exc}", file=sys.stderr)
-        return 2
+    elif shape == "cubemap":
+        face_base = d["base"] + layout["data_offset"]
+        for face in range(6):
+            for mip in layout["mips"][:count]:
+                tiled = pool.read_range(face_base + face * layout["face_size"] + mip["offset"],
+                                        mip["region"], cache,
+                                        bcpack_mode=bcpack_mode, bcpack_history=history)
+                payload += detile(layout, mip, tiled)
+    else:
+        for mip in layout["mips"][:count]:
+            tiled = pool.read_range(d["base"] + mip["offset"], mip["region"], cache,
+                                    bcpack_mode=bcpack_mode, bcpack_history=history)
+            payload += detile(layout, mip, tiled)
     if 148 + len(payload) > MAX_OUTPUT:
-        print("DDS exceeds the 256 MiB output limit", file=sys.stderr)
-        return 2
-    if os.path.exists(out_path) and not force:
-        print(f"{out_path} exists; pass --force to replace it", file=sys.stderr)
-        return 2
+        raise LayoutError("DDS exceeds the 256 MiB output limit")
     top = layout["mips"][0]
     linear = (top["blocks_w"] * top["blocks_h"] * layout["element_bytes"]
               if d["format"] in BC_FORMATS else d["width"] * layout["element_bytes"])
-    blob = dds_bytes(
+    return dds_bytes(
         d["width"], d["height"], d["format"], count, linear, bytes(payload),
         depth=d["depth"] if shape == "volume" else 1,
         array_size=d["depth"] if shape == "2d_array" else 1,
         is_cube=(shape == "cubemap"),
         is_volume=(shape == "volume"),
     )
-    with open(out_path, "wb") as f:
-        f.write(blob)
+
+
+def _write_atomic(path, data):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def export(pool, index, out_path, mips=None, force=False, *, allow_provisional=False, history=None):
+    a = analyze(pool, index)
+    try:
+        blob = _encode_dds(pool, a, mips, allow_provisional=allow_provisional, history=history)
+    except bcpack.BcpackProvisionalError as exc:
+        print(f"texture {index}: provisional BCPack history required ({exc}); pass --allow-provisional",
+              file=sys.stderr)
+        return 2
+    except (BcpackRequired, OSError, ValueError, zlib.error) as exc:
+        print(f"texture {index}: {exc}", file=sys.stderr)
+        return 2
+    if os.path.exists(out_path) and not force:
+        print(f"{out_path} exists; pass --force to replace it", file=sys.stderr)
+        return 2
+    _write_atomic(out_path, blob)
+    d = a["descriptor"]
+    shape = a.get("shape", "2d")
+    count = d["mips"] if mips is None else mips
     dims = (f"{d['width']}x{d['height']}x{d['depth']}" if shape in ("2d_array", "volume")
             else f"{d['width']}x{d['height']}")
     print(f"texture {index}: {shape} {dims} fmt {d['format']} {count} mips "
@@ -1410,9 +1425,38 @@ def export(pool, index, out_path, mips=None, force=False, *, allow_provisional=F
     return 0
 
 
+def export_bcpack_candidates(pool, out_dir, candidates, *, history=None):
+    """Complete rpf9dump chains. Missing results keep the native raw/zlib fallback."""
+    codecs = bcpack.SUPPORTED_REBUILD_CODECS
+    results = {}
+    if not any(c[4] in codecs for c in pool.chunks):
+        return results
+    for index_text, name in candidates.items():
+        index = int(index_text)
+        if not name.endswith(".dds") or os.path.basename(name) != name or os.path.splitdrive(name)[0]:
+            raise ValueError(f"invalid output filename for texture {index}")
+        a = analyze(pool, index)
+        if not a.get("full_chain"):
+            continue
+        used = set().union(*a["mip_codecs"])
+        if not used.intersection(codecs) or not used <= codecs | {0, 8}:
+            continue
+        try:
+            blob = _encode_dds(pool, a, None, allow_provisional=False, history=history)
+        except (BcpackRequired, OSError, ValueError, zlib.error) as exc:
+            results[index] = f"BCPack: {exc}"
+            continue
+        _write_atomic(os.path.join(out_dir, name), blob)
+        results[index] = None
+    return results
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
+    bulk = sub.add_parser("rpf9dump", help="export candidate textures supplied by rpf9dump on stdin")
+    bulk.add_argument("pool")
+    bulk.add_argument("out_dir")
     ps = sub.add_parser("scan", help="aggregate counters over pools")
     ps.add_argument("paths", nargs="+")
     ps.add_argument("--json")
@@ -1426,8 +1470,6 @@ def main(argv=None):
     pc.add_argument("index", type=int)
     pc.add_argument("--allow-provisional", action="store_true",
                     help="allow unconfirmed built-in BCPack history entries")
-    pc.add_argument("--history",
-                    help="local JSON file or directory supplying BC6H/BC7 initial history tables")
     pe = sub.add_parser("export", help="write the full chain as DDS")
     pe.add_argument("pool")
     pe.add_argument("index", type=int)
@@ -1436,8 +1478,9 @@ def main(argv=None):
     pe.add_argument("--force", action="store_true")
     pe.add_argument("--allow-provisional", action="store_true",
                     help="allow unconfirmed built-in BCPack history entries")
-    pe.add_argument("--history",
-                    help="local JSON file or directory supplying BC6H/BC7 initial history tables")
+    for parser in (pc, pe, bulk):
+        parser.add_argument("--history",
+                            help="local JSON file or directory supplying BC6H/BC7 initial history tables")
     a = ap.parse_args(argv)
     if a.cmd == "scan":
         pools = []
@@ -1455,6 +1498,10 @@ def main(argv=None):
         print(f"ERROR: {a.pool}: {exc}", file=sys.stderr)
         return 2
     try:
+        if a.cmd == "rpf9dump":
+            results = export_bcpack_candidates(pool, a.out_dir, json.load(sys.stdin), history=a.history)
+            json.dump(results, sys.stdout)
+            return 0
         if not 0 <= a.index < pool.textures:
             print(f"ERROR: texture {a.index} is out of range: {a.pool} holds {pool.textures}",
                   file=sys.stderr)
