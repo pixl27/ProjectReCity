@@ -1,9 +1,9 @@
 // A Vulkan-backed ID3D12Device (PC ABI) for the Xbox-ABI device proxy (d3d12_xs_device.cpp) to forward to.
 // Implemented: queues, allocators, command lists, fences, descriptor heaps, render-target and depth-stencil views,
 // committed buffers and textures (2D, multisampled 2D, 3D) and their 1/2/3 variants, allocation info, CPU
-// texture copies (WriteToSubresource/ReadFromSubresource), query heaps, a few feature queries. Everything else is a
-// generated stub that reports itself once. See docs/d3d12_vulkan.md section 4.1/4.2 for what each answer means and
-// what is still open.
+// texture copies (WriteToSubresource/ReadFromSubresource), query heaps, constants-only graphics root signatures
+// and some feature queries. Everything else is a generated stub that reports itself once. See sections 4.1/4.2
+// of docs/d3d12_vulkan.md for what each answer means and what is still open.
 #include "d3d12_com.h"
 
 #include "d3d12_stubs.h"  // generated
@@ -11,8 +11,11 @@
 #include "d3d12_trace.h"
 #include "d3d12_xs_device.h"
 #include "../src/gfx10_descriptors.h"
+#include "../src/offline_shader_lookup.h"
+#include "../src/root_signature.h"
 #include "../src/vulkan_bindless.h"
 #include "../src/vulkan_memory.h"
+#include "../src/vulkan_robustness.h"
 #include "../src/resource_tiling.h"
 
 #include <algorithm>
@@ -22,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <set>
 #include <string>
 #include <vector>
@@ -218,6 +222,7 @@ VkImageCreateInfo texture_create_info(const D3D12_RESOURCE_DESC& desc, const For
 // What a device's children need from it, kept apart from the COM class so children can hold a plain pointer.
 struct DeviceState {
     VulkanDeviceInfo info;
+    OfflineShaderLookup shaders;
     std::unique_ptr<recity::VulkanContext> context;
     VkPhysicalDeviceMemoryProperties memory{};
     // D3D-96: upload-heap buffers prefer DEVICE_LOCAL | HOST_VISIBLE memory, so the GPU reads them from VRAM. Only
@@ -236,9 +241,6 @@ struct DeviceState {
     PFN_vkGetPhysicalDeviceImageFormatProperties image_format_properties = nullptr;
     PFN_vkGetDeviceImageMemoryRequirements image_requirements = nullptr;  // Vulkan 1.3 or VK_KHR_maintenance4
     PFN_vkGetPhysicalDeviceFormatProperties2 format_properties2 = nullptr;
-
-    // Cached physical-device no-attachment sample counts for D3D12_OPTIONS19.
-    UINT no_output_sample_counts = 0;
 
     // VK_EXT_host_image_copy; null unless the device enabled it and its copies accept GENERAL.
     PFN_vkCopyMemoryToImageEXT copy_memory_to_image = nullptr;
@@ -605,6 +607,20 @@ private:
     std::unique_ptr<std::byte[]> storage_;
 };
 
+// Opaque console addresses are resolved in the owning VulkanContext and never reused.
+D3D12_GPU_VIRTUAL_ADDRESS reserve_buffer_address(UINT64 bytes) {
+    constexpr UINT64 alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    constexpr UINT64 limit = UINT64{1} << 48;
+    static std::atomic<UINT64> next{alignment};
+    if (!bytes || bytes > (UINT64{1} << 40)) return 0;
+    const UINT64 span = (bytes + alignment - 1) & ~(alignment - 1);
+    UINT64 base = next.load(std::memory_order_relaxed);
+    while (base <= limit - span) {
+        if (next.compare_exchange_weak(base, base + span, std::memory_order_relaxed)) return base;
+    }
+    return 0;
+}
+
 class Resource final
     : public Child<Resource, ID3D12ResourceStubs, ID3D12Object, ID3D12DeviceChild, ID3D12Pageable, ID3D12Resource> {
 public:
@@ -632,6 +648,8 @@ public:
     VkImageAspectFlags aspects() const { return aspects_; }
     std::uint64_t image_address() const { return image_address_; }  // what a T# names the texture by
     VkMemoryPropertyFlags memory_flags() const { return memory_flags_; }  // of the memory type behind it
+
+    D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override { return buffer_address_; }
 
     HRESULT create_buffer() {
         auto& vk = device_.context->vk;
@@ -666,6 +684,9 @@ public:
             log_once("default-heap buffers are not zero-filled yet; dimension", int(desc_.Dimension));
         }
         recity::ResourceBinding binding{};  // a buffer: no image
+        buffer_address_ = reserve_buffer_address(desc_.Width);
+        if (!buffer_address_) return E_OUTOFMEMORY;
+        binding.va = buffer_address_;
         binding.buffer = buffer_;
         binding.size = desc_.Width;
         device_.context->add_resource(id(), binding);
@@ -1027,6 +1048,7 @@ private:
     void* mapped_ = nullptr;
     VkFormat format_ = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspects_ = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS buffer_address_ = 0;
     std::uint64_t image_address_ = 0;
     bool reserved_ = false;
     recity::ResourceBinding binding_{};  // a texture's, as registered with the context
@@ -1283,6 +1305,292 @@ struct OwnedRuntime {
     VkInstance instance = VK_NULL_HANDLE;
 };
 
+// The translator reads s0..s31 plus two 64-bit base addresses.
+constexpr uint32_t kGraphicsPushConstantBytes = 144;
+
+class RootSignature final
+    : public Child<RootSignature, ID3D12RootSignatureStubs, ID3D12Object, ID3D12DeviceChild,
+                   ID3D12RootSignature> {
+public:
+    static constexpr GUID kTag{0x4f763c71, 0xce3e, 0x4609, {0x96, 0x1a, 0xbc, 0xd7, 0xab, 0x82, 0xc2, 0xf1}};
+
+    RootSignature(DeviceState& device, rootsig::RootSignature signature, rootsig::PackResult packing)
+        : device_(device), signature_(std::move(signature)), packing_(std::move(packing)) {}
+
+    ~RootSignature() override {
+        if (layout_) device_.context->vk.vkDestroyPipelineLayout(device_.info.device, layout_, nullptr);
+    }
+
+    HRESULT create() {
+        const VkDescriptorSetLayout set = device_.bindless->layout();
+        const VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                       kGraphicsPushConstantBytes};
+        VkPipelineLayoutCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        info.setLayoutCount = 1;
+        info.pSetLayouts = &set;
+        info.pushConstantRangeCount = 1;
+        info.pPushConstantRanges = &push;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        const VkResult result = device_.context->vk.vkCreatePipelineLayout(device_.info.device, &info, nullptr,
+                                                                           &layout);
+        if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) return E_OUTOFMEMORY;
+        if (result != VK_SUCCESS) return E_FAIL;
+        layout_ = layout;
+        return S_OK;
+    }
+
+    VkPipelineLayout layout() const { return layout_; }
+    bool belongs_to(DeviceState& device) const { return &device_ == &device; }
+    bool allows_input_layout() const {
+        return (signature_.flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT) != 0;
+    }
+    bool constants(UINT param, UINT& first, UINT& count) const {
+        if (param >= signature_.params.size() || signature_.params[param].type != rootsig::ParamType::Constants)
+            return false;
+        for (UINT i = 0; i < packing_.provenance.size(); ++i) {
+            if (packing_.provenance[i].param_index == param) {
+                first = i;
+                count = signature_.params[param].num_values;
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    DeviceState& device_;
+    rootsig::RootSignature signature_;
+    rootsig::PackResult packing_;
+    VkPipelineLayout layout_ = VK_NULL_HANDLE;
+};
+
+// ReCity host envelope, version 1. Guest bytecode is resolved through the offline index.
+constexpr uint32_t kTranslatedMagic = 0x50534352; // RCSP
+HRESULT translated_words(OfflineShaderLookup& lookup, D3D12_SHADER_BYTECODE code, VkShaderStageFlagBits stage, bool position_input,
+                         std::vector<uint32_t>& words) {
+    if (!code.pShaderBytecode || !code.BytecodeLength) return E_INVALIDARG;
+    uint32_t header[3]{};
+    std::memcpy(header, code.pShaderBytecode, (std::min)(code.BytecodeLength, sizeof(header)));
+    if (header[0] == kTranslatedMagic) {
+        if (header[1] != 1) return E_NOTIMPL;
+        if (header[2] != static_cast<uint32_t>(stage) || code.BytecodeLength % 4 || code.BytecodeLength < sizeof(header) + 20)
+            return E_INVALIDARG;
+        words.resize((code.BytecodeLength - sizeof(header)) / 4);
+        std::memcpy(words.data(), static_cast<const uint8_t*>(code.pShaderBytecode) + sizeof(header), words.size() * 4);
+    } else {
+        HRESULT hr = lookup.resolve(stage == VK_SHADER_STAGE_VERTEX_BIT ? "vs" : "ps",
+                                    code.pShaderBytecode, code.BytecodeLength, words);
+        if (FAILED(hr)) return hr;
+    }
+    if (words[0] != 0x07230203 || words[1] < 0x10000 || words[1] > 0x10600 || !words[3] || words[4])
+        return E_INVALIDARG;
+    // Offline validation owns SPIR-V semantics. This pass limits the host ABI to resources and
+    // stage interfaces that this draw path actually supplies. Decorations precede variables.
+    const bool vertex = stage == VK_SHADER_STAGE_VERTEX_BIT;
+    bool entry = false, has_output = false;
+    std::set<uint32_t> supported_inputs, supported_outputs;
+    std::set<uint32_t> floats, position_vectors, position_pointers;
+    uint32_t position_id = 0;
+    bool has_position_input = false;
+    for (size_t i = 5; i < words.size();) {
+        uint32_t n = words[i] >> 16;
+        if (!n || n > words.size() - i) return E_INVALIDARG;
+        const uint32_t opcode = words[i] & 0xffff;
+        if (opcode == 17) { // OpCapability Shader only
+            if (n != 2) return E_INVALIDARG;
+            if (words[i + 1] != 1) return E_NOTIMPL;
+        } else if (opcode == 10) { // OpExtension
+            return E_NOTIMPL;
+        } else if (position_input && opcode == 22) { // OpTypeFloat
+            if (n != 3) return E_INVALIDARG;
+            if (words[i + 2] == 32) floats.insert(words[i + 1]);
+        } else if (position_input && opcode == 23) { // OpTypeVector
+            if (n != 4) return E_INVALIDARG;
+            // The offline translator uses vec4; vertex fetch fills its missing z/w with 0/1.
+            if ((words[i + 3] == 2 || words[i + 3] == 4) && floats.count(words[i + 2]))
+                position_vectors.insert(words[i + 1]);
+        } else if (position_input && opcode == 32) { // OpTypePointer
+            if (n != 4) return E_INVALIDARG;
+            if (words[i + 2] == 1 && position_vectors.count(words[i + 3])) position_pointers.insert(words[i + 1]);
+        } else if (opcode == 71) { // OpDecorate
+            if (n < 3) return E_INVALIDARG;
+            const uint32_t target = words[i + 1], decoration = words[i + 2];
+            if (decoration == 33 || decoration == 34) return E_NOTIMPL; // Binding / DescriptorSet
+            if (decoration == 11 || decoration == 30) { // BuiltIn / Location
+                if (n != 4) return E_INVALIDARG;
+                const uint32_t value = words[i + 3];
+                if (vertex && decoration == 11 && (value == 42 || value == 43)) // VertexIndex / InstanceIndex
+                    supported_inputs.insert(target);
+                else if (position_input && decoration == 30 && value == 0 && !position_id)
+                    position_id = target;
+                else if ((vertex && decoration == 11 && value == 0) || // Position
+                         (!vertex && decoration == 30 && value == 0)) // SV_Target0
+                    supported_outputs.insert(target);
+                else return E_NOTIMPL;
+            }
+        } else if (opcode == 59) { // OpVariable
+            if (n < 4) return E_INVALIDARG;
+            const uint32_t id = words[i + 2], storage = words[i + 3];
+            if (storage == 1) { // Input
+                if (position_input && position_id && position_id == id) {
+                    if (!position_pointers.count(words[i + 1])) return E_NOTIMPL;
+                    has_position_input = true;
+                } else if (!supported_inputs.count(id)) return E_NOTIMPL;
+            } else if (storage == 3) { // Output
+                if (!supported_outputs.count(id) || has_output) return E_NOTIMPL;
+                has_output = true;
+            } else if (storage != 6 && storage != 7 && storage != 9) {
+                return E_NOTIMPL; // Only Private, Function and PushConstant require no bound descriptor.
+            }
+        } else if (opcode == 15) { // OpEntryPoint
+            if (entry || n < 5 || words[i + 1] != (stage == VK_SHADER_STAGE_VERTEX_BIT ? 0u : 4u) ||
+                std::memcmp(&words[i + 3], "main", 5) != 0) return E_INVALIDARG;
+            entry = true;
+        }
+        i += n;
+    }
+    if (!entry) return E_INVALIDARG;
+    return has_output && has_position_input == position_input ? S_OK : E_NOTIMPL;
+}
+
+class GraphicsPipeline final
+    : public Child<GraphicsPipeline, ID3D12PipelineStateStubs, ID3D12Object, ID3D12DeviceChild,
+                   ID3D12Pageable, ID3D12PipelineState> {
+public:
+    static constexpr GUID kTag{0x882e93ca, 0x723d, 0x42de, {0x81, 0x99, 0xd2, 0x68, 0xab, 0xf1, 0xca, 0x10}};
+    GraphicsPipeline(VkDevice device, PFN_vkDestroyPipeline destroy, RootSignature* root, IUnknown* identity)
+        : device_(device), destroy_(destroy), root_(root), owner(identity) {
+        root_->AddRef();
+        attach_device(identity);
+    }
+    ~GraphicsPipeline() override {
+        if (pipeline) destroy_(device_, pipeline, nullptr);
+        root_->Release();
+    }
+    VkDevice device_;
+    PFN_vkDestroyPipeline destroy_;
+    RootSignature* root_;
+    IUnknown* owner;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    UINT vertex_fetch_bytes = 0;
+    bool robust_vertex_fetch = false;
+};
+
+HRESULT create_triangle_pipeline(DeviceState& state, IUnknown* owner, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d,
+                                 REFIID riid, void** out) {
+    auto* root = RootSignature::from<RootSignature>(d.pRootSignature);
+    if (!root || !root->belongs_to(state)) return E_INVALIDARG;
+    const auto& r = d.RasterizerState;
+    const auto& b = d.BlendState.RenderTarget[0];
+    if (d.PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || d.NumRenderTargets != 1 ||
+        d.RTVFormats[0] != DXGI_FORMAT_R8G8B8A8_UNORM || d.DSVFormat != DXGI_FORMAT_UNKNOWN ||
+        d.SampleDesc.Count != 1 || d.SampleDesc.Quality || d.InputLayout.NumElements > 1 || d.GS.BytecodeLength ||
+        d.HS.BytecodeLength || d.DS.BytecodeLength || d.StreamOutput.NumEntries || d.StreamOutput.NumStrides ||
+        d.IBStripCutValue != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED || d.NodeMask > 1 || d.Flags ||
+        d.CachedPSO.CachedBlobSizeInBytes || r.FillMode != D3D12_FILL_MODE_SOLID || r.CullMode != D3D12_CULL_MODE_NONE ||
+        !r.DepthClipEnable || r.DepthBias || r.DepthBiasClamp || r.SlopeScaledDepthBias || r.ForcedSampleCount ||
+        r.MultisampleEnable || r.AntialiasedLineEnable || r.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF ||
+        d.DepthStencilState.DepthEnable || d.DepthStencilState.StencilEnable || d.BlendState.AlphaToCoverageEnable ||
+        d.BlendState.IndependentBlendEnable || b.BlendEnable || b.LogicOpEnable || (b.RenderTargetWriteMask & ~15))
+        return E_NOTIMPL;
+    const bool position_input = d.InputLayout.NumElements == 1;
+    VkVertexInputAttributeDescription attribute{0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
+    if (position_input) {
+        if (!d.InputLayout.pInputElementDescs || !root->allows_input_layout()) return E_INVALIDARG;
+        const auto& element = d.InputLayout.pInputElementDescs[0];
+        if (!element.SemanticName) return E_INVALIDARG;
+        if (_stricmp(element.SemanticName, "POSITION") || element.SemanticIndex || element.InputSlot ||
+            element.Format != DXGI_FORMAT_R32G32_FLOAT ||
+            element.InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA || element.InstanceDataStepRate)
+            return E_NOTIMPL;
+        attribute.offset = element.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT ? 0 : element.AlignedByteOffset;
+        if (attribute.offset % 4 || attribute.offset > 2048 - 8) return E_NOTIMPL;
+    }
+    std::vector<uint32_t> words[2];
+    constexpr VkShaderStageFlagBits stages[]{VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
+    HRESULT hr = translated_words(state.shaders, d.VS, stages[0], position_input, words[0]);
+    if (FAILED(hr)) return hr;
+    hr = translated_words(state.shaders, d.PS, stages[1], false, words[1]);
+    if (FAILED(hr)) return hr;
+    VkDevice dev = state.info.device;
+    const auto proc = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+        state.info.get_instance_proc(state.info.instance, "vkGetDeviceProcAddr"));
+    if (!proc) return E_NOTIMPL;
+    auto make_module = reinterpret_cast<PFN_vkCreateShaderModule>(proc(dev, "vkCreateShaderModule"));
+    auto drop_module = reinterpret_cast<PFN_vkDestroyShaderModule>(proc(dev, "vkDestroyShaderModule"));
+    auto make_pipeline = reinterpret_cast<PFN_vkCreateGraphicsPipelines>(proc(dev, "vkCreateGraphicsPipelines"));
+    auto drop_pipeline = reinterpret_cast<PFN_vkDestroyPipeline>(proc(dev, "vkDestroyPipeline"));
+    if (!make_module || !drop_module || !make_pipeline || !drop_pipeline) return E_NOTIMPL;
+    auto* object = new GraphicsPipeline(dev, drop_pipeline, root, owner);
+    VkPipelineShaderStageCreateInfo shader[2]{};
+    VkResult result = VK_SUCCESS;
+    for (size_t i = 0; i < 2; ++i) {
+        VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        module.codeSize = words[i].size() * 4;
+        module.pCode = words[i].data();
+        shader[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        shader[i].stage = stages[i];
+        shader[i].pName = "main";
+        result = make_module(dev, &module, nullptr, &shader[i].module);
+        if (result != VK_SUCCESS) break;
+    }
+    if (result == VK_SUCCESS) {
+        VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        const VkVertexInputBindingDescription binding{0, 0, VK_VERTEX_INPUT_RATE_VERTEX};
+        if (position_input) {
+            input.vertexBindingDescriptionCount = input.vertexAttributeDescriptionCount = 1;
+            input.pVertexBindingDescriptions = &binding;
+            input.pVertexAttributeDescriptions = &attribute;
+            object->vertex_fetch_bytes = attribute.offset + 8;
+            object->robust_vertex_fetch = state.info.robust_buffer_access2;
+        }
+        VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        viewport.viewportCount = viewport.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        raster.polygonMode = VK_POLYGON_MODE_FILL;
+        raster.frontFace = r.FrontCounterClockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+        raster.lineWidth = 1.f;
+        VkPipelineMultisampleStateCreateInfo samples{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        samples.pSampleMask = &d.SampleMask;
+        VkPipelineColorBlendAttachmentState attachment{};
+        attachment.colorWriteMask = b.RenderTargetWriteMask;
+        VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        blend.attachmentCount = 1;
+        blend.pAttachments = &attachment;
+        constexpr VkDynamicState dynamic_states[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                                                  VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE};
+        VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dynamic.dynamicStateCount = position_input ? 3 : 2;
+        dynamic.pDynamicStates = dynamic_states;
+        const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+        VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachmentFormats = &format;
+        VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        info.pNext = &rendering;
+        info.stageCount = 2;
+        info.pStages = shader;
+        info.pVertexInputState = &input;
+        info.pInputAssemblyState = &assembly;
+        info.pViewportState = &viewport;
+        info.pRasterizationState = &raster;
+        info.pMultisampleState = &samples;
+        info.pColorBlendState = &blend;
+        info.pDynamicState = &dynamic;
+        info.layout = root->layout();
+        result = make_pipeline(dev, VK_NULL_HANDLE, 1, &info, nullptr, &object->pipeline);
+    }
+    for (auto& s : shader) if (s.module) drop_module(dev, s.module, nullptr);
+    if (result != VK_SUCCESS) {
+        object->Release();
+        return result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY ? E_OUTOFMEMORY : E_FAIL;
+    }
+    return hand_out(object, riid, out);
+}
+
 class Device final
     : public Object<Device, ID3D12Device11Stubs, ID3D12Object, ID3D12Device, ID3D12Device1, ID3D12Device2,
                     ID3D12Device3, ID3D12Device4, ID3D12Device5, ID3D12Device6, ID3D12Device7, ID3D12Device8,
@@ -1324,33 +1632,21 @@ public:
                 state_.image_requirements =
                     reinterpret_cast<PFN_vkGetDeviceImageMemoryRequirements>(get_device(info.device, name));
 
-        if (info.physical && info.get_instance_proc) {
-            const auto get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
-                info.get_instance_proc(info.instance, "vkGetPhysicalDeviceProperties"));
-            if (get_props) {
-                VkPhysicalDeviceProperties props{};
-                get_props(info.physical, &props);
-                if (state_.info.max_push_constants_size == 0) {
-                    state_.info.max_push_constants_size = props.limits.maxPushConstantsSize;
-                    state_.info.push_constants_need_fallback = (state_.info.max_push_constants_size < 144);
-                }
-                constexpr VkSampleCountFlags kD3D12SampleCounts =
-                    VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT |
-                    VK_SAMPLE_COUNT_8_BIT | VK_SAMPLE_COUNT_16_BIT | VK_SAMPLE_COUNT_32_BIT;
-                state_.no_output_sample_counts =
-                    static_cast<UINT>(props.limits.framebufferNoAttachmentsSampleCounts & kD3D12SampleCounts);
-            }
+        VkPhysicalDeviceProperties properties{};
+        device_properties(info.physical, &properties);
+        if (state_.info.max_push_constants_size == 0) {
+            state_.info.max_push_constants_size = properties.limits.maxPushConstantsSize;
+            state_.info.push_constants_need_fallback = (state_.info.max_push_constants_size < kGraphicsPushConstantBytes);
         }
 
         state_.context = std::make_unique<recity::VulkanContext>(get_device, info.device,
                                                                   info.separate_depth_stencil_layouts,
-                                                                  info.conditional_rendering);
+                                                                  info.conditional_rendering, info.robust_buffer_access2);
+        state_.context->set_viewport_limits(properties.limits);
         if (info.host_image_copy) load_host_image_copy(get_device);
         if (info.bindless && state_.context->loaded() && !create_bindless(get_device))
             std::fprintf(stderr, "[rt] d3d12: the bindless set 0 could not be created\n");
         // Timestamps: what the one VkQueue every D3D12 queue submits to can write.
-        VkPhysicalDeviceProperties properties{};
-        device_properties(info.physical, &properties);
         std::uint32_t family_count = 0;
         queue_families(info.physical, &family_count, nullptr);
         std::vector<VkQueueFamilyProperties> families(family_count);
@@ -1485,11 +1781,23 @@ public:
         return d3d12_trace::result(method, create_command_allocator(type, riid, out, identity()));
     }
 
+    HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
+                                                         REFIID riid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!desc) return E_INVALIDARG;
+        try {
+            return d3d12_trace::result("ID3D12Device::CreateGraphicsPipelineState",
+                                       create_triangle_pipeline(state_, identity(), *desc, riid, out));
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+    }
+
     HRESULT STDMETHODCALLTYPE CreateCommandList(UINT, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* allocator,
                                                 ID3D12PipelineState* state, REFIID riid, void** out) override {
         constexpr auto method = "ID3D12Device::CreateCommandList";
-        if (state) stub("ID3D12Device::CreateCommandList(initial pipeline state)");
-        return d3d12_trace::result(method, create_command_list(type, allocator, riid, out, identity()));
+        return d3d12_trace::result(method, create_command_list(type, allocator, riid, out, identity(), state));
     }
 
     // Device4: a list created closed, without an allocator.
@@ -1514,6 +1822,58 @@ public:
     HRESULT STDMETHODCALLTYPE CreateFence(UINT64 initial, D3D12_FENCE_FLAGS flags, REFIID riid, void** out) override {
         constexpr auto method = "ID3D12Device::CreateFence";
         return d3d12_trace::result(method, create_fence(*state_.context, initial, flags, riid, out, identity()));
+    }
+
+    HRESULT STDMETHODCALLTYPE CreateRootSignature(UINT node, const void* blob, SIZE_T size, REFIID riid,
+                                                 void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (node > 1 || !blob || size < 4 || std::memcmp(blob, "DXBC", 4) != 0) return E_INVALIDARG;
+
+        try {
+            auto decoded = rootsig::parse_rts0(static_cast<const uint8_t*>(blob), size);
+            if (!decoded.ok) return E_INVALIDARG;
+            const auto& signature = decoded.sig;
+            if (signature.version == rootsig::Version::V1_2 || !signature.static_samplers.empty() ||
+                (signature.flags & ~uint32_t{D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT}) != 0)
+                return E_NOTIMPL;
+            uint32_t constant_count = 0;
+            for (size_t i = 0; i < signature.params.size(); ++i) {
+                const auto& parameter = signature.params[i];
+                if (parameter.type != rootsig::ParamType::Constants) return E_NOTIMPL;
+                if (!parameter.num_values || parameter.num_values > rootsig::kMaxD3d12Cost - constant_count)
+                    return E_INVALIDARG;
+                constant_count += parameter.num_values;
+                using Visibility = rootsig::Visibility;
+                if (parameter.visibility != Visibility::All && parameter.visibility != Visibility::Vertex &&
+                    parameter.visibility != Visibility::Pixel)
+                    return E_NOTIMPL;
+                for (size_t j = 0; j < i; ++j) {
+                    const auto& earlier = signature.params[j];
+                    if (earlier.shader_register == parameter.shader_register &&
+                        earlier.register_space == parameter.register_space &&
+                        (earlier.visibility == parameter.visibility || earlier.visibility == Visibility::All ||
+                         parameter.visibility == Visibility::All))
+                        return E_INVALIDARG;
+                }
+            }
+            auto packing = rootsig::pack(signature);
+            if (!packing.ok) return E_NOTIMPL;
+            if (!state_.bindless || state_.info.max_push_constants_size < kGraphicsPushConstantBytes ||
+                !state_.context->vk.vkCreatePipelineLayout || !state_.context->vk.vkDestroyPipelineLayout)
+                return E_NOTIMPL;
+
+            auto* object = new RootSignature(state_, std::move(decoded.sig), std::move(packing));
+            object->attach_device(identity());
+            const HRESULT result = object->create();
+            if (FAILED(result)) {
+                object->Release();
+                return result;
+            }
+            return hand_out(object, riid, out);
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
     }
 
     HRESULT STDMETHODCALLTYPE CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC* desc, REFIID riid,
@@ -2334,7 +2694,8 @@ public:
             auto* opts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS19*>(data);
             *opts = {};
             opts->MismatchingOutputDimensionsSupported = FALSE;
-            opts->SupportedSampleCountsWithNoOutputs = state_.no_output_sample_counts;
+            // D3D12 specifies 1 until sample-frequency draws without RTVs or a DSV are supported.
+            opts->SupportedSampleCountsWithNoOutputs = 1;
             opts->PointSamplingAddressesNeverRoundUp = FALSE;
             opts->RasterizerDesc2Supported = FALSE;
             opts->NarrowQuadrilateralLinesSupported = FALSE;
@@ -2887,6 +3248,38 @@ VkDescriptorSetLayout bindless_set_layout(ID3D12Device* device) {
     return set ? set->layout() : VK_NULL_HANDLE;
 }
 
+std::vector<uint32_t> translated_shader_blob(const std::vector<uint32_t>& words, VkShaderStageFlagBits stage) {
+    std::vector<uint32_t> result{kTranslatedMagic, 1, static_cast<uint32_t>(stage)};
+    result.insert(result.end(), words.begin(), words.end());
+    return result;
+}
+
+bool graphics_pipeline_binding(ID3D12PipelineState* state, IUnknown* device, VkPipeline& pipeline,
+                               ID3D12RootSignature*& root, UINT& vertex_fetch_bytes, bool& robust_vertex_fetch) {
+    auto* pso = GraphicsPipeline::from<GraphicsPipeline>(state);
+    if (!pso || pso->owner != device) return false;
+    pipeline = pso->pipeline;
+    root = pso->root_;
+    vertex_fetch_bytes = pso->vertex_fetch_bytes;
+    robust_vertex_fetch = pso->robust_vertex_fetch;
+    return true;
+}
+
+bool graphics_root_constant_range(ID3D12RootSignature* root, UINT parameter, UINT& first_word, UINT& word_count) {
+    auto* impl = RootSignature::from<RootSignature>(root);
+    return impl && impl->constants(parameter, first_word, word_count);
+}
+
+VkPipelineLayout root_signature_pipeline_layout(ID3D12RootSignature* signature) {
+    if (!signature) return VK_NULL_HANDLE;
+    void* implementation = nullptr;
+    if (FAILED(signature->QueryInterface(RootSignature::kTag, &implementation))) return VK_NULL_HANDLE;
+    auto* root = static_cast<RootSignature*>(implementation);
+    const VkPipelineLayout layout = root->layout();
+    root->Release();
+    return layout;
+}
+
 // Creates its own Vulkan 1.3 instance and device. RECITY_VK_VALIDATION=1 adds VK_LAYER_KHRONOS_validation.
 HRESULT create_vulkan_device_standalone(REFIID riid, void** out) {
     if (!out) return E_POINTER;
@@ -2932,6 +3325,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out) {
 #define RECITY_INSTANCE(name) const auto name = reinterpret_cast<PFN_##name>(get(owned.instance, #name))
     RECITY_INSTANCE(vkEnumeratePhysicalDevices);
     RECITY_INSTANCE(vkGetPhysicalDeviceProperties);
+    RECITY_INSTANCE(vkGetPhysicalDeviceProperties2);
     RECITY_INSTANCE(vkGetPhysicalDeviceQueueFamilyProperties);
     RECITY_INSTANCE(vkGetPhysicalDeviceFeatures2);
     RECITY_INSTANCE(vkEnumerateDeviceExtensionProperties);
@@ -3086,6 +3480,9 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out) {
     device_info.pQueueCreateInfos = &queue_info;
     device_info.pEnabledFeatures = &enable;
     std::vector<const char*> device_extensions;
+    VkPhysicalDeviceRobustness2FeaturesEXT robust{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+    info.robust_buffer_access2 = recity::enable_robust_buffer_access2(info.physical, vkGetPhysicalDeviceFeatures2,
+        vkGetPhysicalDeviceProperties2, extensions, info.bindless, robust, enable, enable13, device_extensions);
     if (info.image_view_min_lod) device_extensions.push_back(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
     if (info.conditional_rendering) device_extensions.push_back(conditional_extension);
     if (info.host_image_copy) device_extensions.push_back(host_image_copy_name);
@@ -3098,7 +3495,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out) {
     reinterpret_cast<PFN_vkGetDeviceQueue>(vkGetDeviceProcAddr(owned.device, "vkGetDeviceQueue"))(
         owned.device, info.queue_family, 0, &info.queue);
     info.max_push_constants_size = chosen.limits.maxPushConstantsSize;
-    info.push_constants_need_fallback = (info.max_push_constants_size < 144);
+    info.push_constants_need_fallback = (info.max_push_constants_size < kGraphicsPushConstantBytes);
     std::fprintf(stderr, "[rt] d3d12: Vulkan device: %s (maxPushConstantsSize: %u bytes)\n", chosen.deviceName,
                  chosen.limits.maxPushConstantsSize);
     if (info.push_constants_need_fallback) {

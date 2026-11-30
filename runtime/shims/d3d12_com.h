@@ -12,6 +12,7 @@
 
 #include <windows.h>
 #include <d3d12.h>
+#include <vector>
 
 #include "../src/vulkan_backend.h"
 
@@ -23,7 +24,7 @@ HRESULT create_command_queue(recity::VulkanContext& context, VkQueue queue, std:
                              IUnknown* device = nullptr);
 HRESULT create_command_allocator(D3D12_COMMAND_LIST_TYPE type, REFIID riid, void** out, IUnknown* device = nullptr);
 HRESULT create_command_list(D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* allocator, REFIID riid,
-                            void** out, IUnknown* device = nullptr);
+                            void** out, IUnknown* device = nullptr, ID3D12PipelineState* state = nullptr);
 HRESULT create_fence(recity::VulkanContext& context, UINT64 initial_value, D3D12_FENCE_FLAGS flags, REFIID riid,
                      void** out, IUnknown* device = nullptr);
 
@@ -63,6 +64,8 @@ struct VulkanDeviceInfo {
     bool pipeline_statistics_query = false;
     // VK_EXT_image_view_min_lod and its minLod feature are enabled on the logical device.
     bool image_view_min_lod = false;
+    // The caller enabled robustBufferAccess2 on this logical device (indexed fetches from a strided VBV).
+    bool robust_buffer_access2 = false;
 };
 
 // A Vulkan-backed ID3D12Device (PC ABI, up to ID3D12Device11) on caller-owned Vulkan objects, which must outlive
@@ -72,6 +75,15 @@ HRESULT create_vulkan_device(const VulkanDeviceInfo& info, REFIID riid, void** o
 // The same, on a Vulkan instance and device of its own (destroyed with the D3D12 device). Picks the first discrete
 // GPU with the features above. RECITY_VK_VALIDATION=1 enables VK_LAYER_KHRONOS_validation.
 HRESULT create_vulkan_device_standalone(REFIID riid, void** out);
+
+// Borrow the Vulkan layout while the ReCity root-signature object is alive.
+VkPipelineLayout root_signature_pipeline_layout(ID3D12RootSignature* signature);
+
+// A host-side envelope for offline translated SPIR-V. Its words are contiguous and contain no pointers.
+std::vector<std::uint32_t> translated_shader_blob(const std::vector<std::uint32_t>& words, VkShaderStageFlagBits stage);
+bool graphics_pipeline_binding(ID3D12PipelineState* state, IUnknown* device, VkPipeline& pipeline,
+                               ID3D12RootSignature*& root, UINT& vertex_fetch_bytes, bool& robust_vertex_fetch);
+bool graphics_root_constant_range(ID3D12RootSignature* root, UINT parameter, UINT& first_word, UINT& word_count);
 
 // Tells a device from create_vulkan_device* that `outer` (the Xbox-ABI proxy that owns it) is what its children's
 // GetDevice must return. No reference is taken: the outer object owns the device.

@@ -396,6 +396,8 @@ class StageResumptionAndStepIsolationTest(unittest.TestCase):
             f.write("off\n")
         with open(os.path.join(spirv_dir, "translation_sources.sha256"), "w", encoding="utf-8") as f:
             f.write(make_game.translation_sources_digest() + "\n")
+        with open(os.path.join(spirv_dir, "lookup.tsv"), "w", encoding="utf-8"):
+            pass
 
         with mock.patch("make_game.py") as mock_py, \
                 mock.patch("make_game.translate") as mock_translate, \

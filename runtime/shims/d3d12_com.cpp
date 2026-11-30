@@ -9,10 +9,13 @@
 #include <atomic>
 #include <bit>
 #include <condition_variable>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <source_location>
 #include <string>
 #include <thread>
 #include <utility>
@@ -79,7 +82,100 @@ class GraphicsCommandList final
 public:
     // {2f8a7c33-91d4-4b6e-8e05-6d3f1a9b2c47}
     static constexpr GUID kTag{0x2f8a7c33, 0x91d4, 0x4b6e, {0x8e, 0x05, 0x6d, 0x3f, 0x1a, 0x9b, 0x2c, 0x47}};
-    explicit GraphicsCommandList(D3D12_COMMAND_LIST_TYPE type) : type_(type) {}
+    GraphicsCommandList(D3D12_COMMAND_LIST_TYPE type, IUnknown* device) : type_(type), owner_(device) {}
+    bool has_invalid_graphics() const { return invalid_graphics_; }
+
+    void STDMETHODCALLTYPE SetGraphicsRootSignature(ID3D12RootSignature* root) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList::SetGraphicsRootSignature");
+        if (!graphics_recording() || (root && !root_signature_pipeline_layout(root))) return check_graphics(false);
+        if (root_.get() != root) {
+            root_ = retain(root);
+            constants_.clear();
+        }
+    }
+
+    void STDMETHODCALLTYPE SetGraphicsRoot32BitConstant(UINT index, UINT value, UINT offset) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstant");
+        set_constants(index, 1, &value, offset);
+    }
+    void STDMETHODCALLTYPE SetGraphicsRoot32BitConstants(UINT index, UINT count, const void* values, UINT offset) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstants");
+        set_constants(index, count, values, offset);
+    }
+    void STDMETHODCALLTYPE SetPipelineState(ID3D12PipelineState* state) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList::SetPipelineState");
+        check_graphics(bind_pipeline(state));
+    }
+    bool bind_pipeline(ID3D12PipelineState* state) {
+        if (!graphics_recording() || !graphics_pipeline_binding(state, owner_, pipeline_, pipeline_root_,
+                                                                vertex_fetch_bytes_, robust_vertex_fetch_))
+            return false;
+        pipeline_owner_ = retain(state);
+        return true;
+    }
+    void STDMETHODCALLTYPE IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY topology) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList::IASetPrimitiveTopology");
+        if (!graphics_recording()) return check_graphics(false);
+        topology_ = topology;
+    }
+    void STDMETHODCALLTYPE RSSetViewports(UINT count, const D3D12_VIEWPORT* viewports) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList::RSSetViewports");
+        if (!graphics_recording() || count > 1 || (count && !viewports)) return check_graphics(false);
+        viewport_set_ = count != 0;
+        if (!count) return;
+        const auto& v = *viewports;
+        viewport_ = {v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth};
+        check_graphics(std::all_of(viewport_.begin(), viewport_.end(), [](float n) { return std::isfinite(n); }) &&
+              v.Width >= 0 && v.Height >= 0 && v.MinDepth >= 0 && v.MinDepth <= 1 && v.MaxDepth >= 0 && v.MaxDepth <= 1);
+    }
+    void STDMETHODCALLTYPE RSSetScissorRects(UINT count, const D3D12_RECT* rects) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList::RSSetScissorRects");
+        if (!graphics_recording() || count > 1 || (count && !rects)) return check_graphics(false);
+        scissor_set_ = count != 0;
+        if (count) {
+            scissor_ = {rects->left, rects->top, rects->right, rects->bottom};
+            check_graphics(scissor_.left <= scissor_.right && scissor_.top <= scissor_.bottom);
+        }
+    }
+    void STDMETHODCALLTYPE OMSetRenderTargets(UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* targets,
+                                             BOOL, const D3D12_CPU_DESCRIPTOR_HANDLE* depth) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList::OMSetRenderTargets");
+        if (!graphics_recording() || depth || count > 1 || (count && (!targets || !targets->ptr))) return check_graphics(false);
+        target_ = count ? *reinterpret_cast<const recity::TargetView*>(targets->ptr) : recity::TargetView{};
+        check_graphics(!count || target_.resource != 0);
+    }
+    void STDMETHODCALLTYPE IASetVertexBuffers(UINT slot, UINT count, const D3D12_VERTEX_BUFFER_VIEW* views) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList::IASetVertexBuffers");
+        if (!graphics_recording()) return check_graphics(false);
+        if (!count) return;
+        if (slot != 0 || count != 1) return check_graphics(false);
+        vertex_buffer_ = views ? recity::VertexBufferView{views->BufferLocation, views->SizeInBytes, views->StrideInBytes}
+                               : recity::VertexBufferView{};
+    }
+    void STDMETHODCALLTYPE IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* view) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList::IASetIndexBuffer");
+        if (!graphics_recording()) return check_graphics(false);
+        if (!view) {
+            index_buffer_ = {};
+            return;
+        }
+        UINT index_size;
+        switch (view->Format) {
+        case DXGI_FORMAT_R16_UINT: index_size = 2; break;
+        case DXGI_FORMAT_R32_UINT: index_size = 4; break;
+        default: return check_graphics(false);
+        }
+        index_buffer_ = {view->BufferLocation, view->SizeInBytes, index_size};
+    }
+    void STDMETHODCALLTYPE DrawInstanced(UINT vertices, UINT instances, UINT first_vertex, UINT first_instance) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList::DrawInstanced");
+        record_draw(vertices, instances, first_vertex, first_instance, std::nullopt);
+    }
+    void STDMETHODCALLTYPE DrawIndexedInstanced(UINT count, UINT instances, UINT first_index, INT base_vertex,
+                                               UINT first_instance) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList::DrawIndexedInstanced");
+        record_draw(0, instances, 0, first_instance, recity::IndexedDraw{index_buffer_, count, first_index, base_vertex});
+    }
 
     const recity::CommandList& commands() const { return list_; }
     UINT front_stencil_ref() const { return front_stencil_ref_; }
@@ -107,9 +203,25 @@ public:
             return d3d12_trace::result(method, E_INVALIDARG);
         if (!list_.reset()) return d3d12_trace::result(method, E_FAIL);  // D3D12 resets only closed lists
         invalid_ = false;
+        invalid_graphics_ = false;
         front_stencil_ref_ = back_stencil_ref_ = 0;  // Reset returns every list state to its default
         stencil_ref_set_ = false;
-        if (state) stub("ID3D12GraphicsCommandList::Reset(initial pipeline state)");
+        root_.reset();
+        constants_.clear();
+        pipeline_owner_.reset();
+        vertex_buffer_ = {};
+        index_buffer_ = {};
+        vertex_fetch_bytes_ = 0;
+        robust_vertex_fetch_ = false;
+        pipeline_root_ = nullptr;
+        pipeline_ = VK_NULL_HANDLE;
+        viewport_set_ = scissor_set_ = false;
+        target_ = {};
+        topology_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        if (state && !bind_pipeline(state)) {
+            check_graphics(false);
+            return d3d12_trace::result(method, E_INVALIDARG);
+        }
         return d3d12_trace::result(method, S_OK);
     }
 
@@ -366,6 +478,15 @@ private:
         if (!ok) invalid_ = true;
     }
 
+    void check_graphics(bool ok, const std::source_location& caller = std::source_location::current()) {
+        if (ok) return;
+        if (!invalid_graphics_ && d3d12_trace::enabled())
+            std::fprintf(stderr, "[rt] d3d12: invalid recording in %s (line %u)\n", caller.function_name(),
+                         unsigned(caller.line()));
+        invalid_graphics_ = true;
+        check(false);
+    }
+
     void atomic_copy(std::uint32_t bytes, ID3D12Resource* dst, UINT64 dst_offset, ID3D12Resource* src,
                      UINT64 src_offset, UINT count, ID3D12Resource* const* resources,
                      const D3D12_SUBRESOURCE_RANGE_UINT64* ranges) {
@@ -439,8 +560,67 @@ private:
     }
 
     D3D12_COMMAND_LIST_TYPE type_;
+    template<class T>
+    static std::shared_ptr<T> retain(T* object) {
+        if (!object) return {};
+        object->AddRef();
+        return std::shared_ptr<T>(object, [](T* p) { p->Release(); });
+    }
+    bool graphics_recording() const { return !list_.closed() && type_ == D3D12_COMMAND_LIST_TYPE_DIRECT; }
+
+    void record_draw(UINT vertices, UINT instances, UINT first_vertex, UINT first_instance,
+                     std::optional<recity::IndexedDraw> indexed) {
+        if (!graphics_recording() || !pipeline_owner_ || !root_ || root_.get() != pipeline_root_ ||
+            topology_ != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST || !target_.resource || !viewport_set_ || !scissor_set_)
+            return check_graphics(false);
+        if (!instances || !(indexed ? indexed->count : vertices)) return;
+        if (indexed && !indexed->within_view()) return check_graphics(false);
+        if (vertex_fetch_bytes_) {
+            const auto& view = vertex_buffer_;
+            if (!view.address || view.address % 4 || view.stride % 4 || view.stride > 2048 ||
+                (view.stride && view.stride < vertex_fetch_bytes_) || view.size < vertex_fetch_bytes_)
+                return check_graphics(false);
+            // GPU-written indices can reach outside the bounded vertex view. With a zero stride
+            // every index fetches the same checked element.
+            if (indexed && view.stride && !robust_vertex_fetch_) return check_graphics(false);
+            if (!indexed) {
+                const std::uint64_t last = std::uint64_t(first_vertex) + vertices - 1;
+                if (last * view.stride > view.size - vertex_fetch_bytes_) return check_graphics(false);
+            }
+        }
+        check_graphics(list_.draw({target_, reinterpret_cast<std::uintptr_t>(pipeline_),
+                          reinterpret_cast<std::uintptr_t>(root_signature_pipeline_layout(root_.get())), pipeline_owner_,
+                          viewport_, scissor_, constants_, vertices, instances, first_vertex, first_instance,
+                          vertex_fetch_bytes_ ? vertex_buffer_ : recity::VertexBufferView{}, indexed}));
+    }
+    void set_constants(UINT index, UINT count, const void* values, UINT offset) {
+        UINT first = 0, size = 0;
+        if (!graphics_recording() || !graphics_root_constant_range(root_.get(), index, first, size) ||
+            offset > size || count > size - offset || (count && !values)) return check_graphics(false);
+        if (!count) return;
+        const auto end = first + offset + count;
+        if (constants_.size() < end) constants_.resize(end);
+        std::memcpy(constants_.data() + first + offset, values, count * sizeof(UINT));
+    }
+
+    IUnknown* owner_;  // retained by Child::attach_device
+    std::shared_ptr<ID3D12RootSignature> root_;
+    std::shared_ptr<ID3D12PipelineState> pipeline_owner_;
+    ID3D12RootSignature* pipeline_root_ = nullptr;  // retained by the pipeline
+    VkPipeline pipeline_ = VK_NULL_HANDLE;
+    recity::VertexBufferView vertex_buffer_{};
+    recity::IndexBufferView index_buffer_{};
+    UINT vertex_fetch_bytes_ = 0;
+    bool robust_vertex_fetch_ = false;
+    std::vector<std::uint32_t> constants_;
+    D3D12_PRIMITIVE_TOPOLOGY topology_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    recity::TargetView target_{};
+    std::array<float, 6> viewport_{};
+    recity::Rect scissor_{};
+    bool viewport_set_ = false, scissor_set_ = false;
     recity::CommandList list_;
     bool invalid_ = false;
+    bool invalid_graphics_ = false;
     UINT front_stencil_ref_ = 0;
     UINT back_stencil_ref_ = 0;
     bool stencil_ref_set_ = false;
@@ -559,8 +739,8 @@ public:
         std::vector<const recity::CommandList*> recorded;
         for (UINT i = 0; i < count; ++i) {
             const GraphicsCommandList* list = GraphicsCommandList::from(lists[i]);
-            if (!list || list->type() == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
-                std::fprintf(stderr, "[rt] d3d12: ExecuteCommandLists: list %u is not a direct command list\n", i);
+            if (!list || list->has_invalid_graphics() || list->type() == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+                std::fprintf(stderr, "[rt] d3d12: ExecuteCommandLists: cannot execute list %u\n", i);
                 last_result_ = recity::ReplayResult::unsupported;
                 d3d12_trace::record(method, "failed");
                 return;
@@ -655,14 +835,18 @@ HRESULT create_command_allocator(D3D12_COMMAND_LIST_TYPE type, REFIID riid, void
 }
 
 HRESULT create_command_list(D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* allocator, REFIID riid,
-                            void** out, IUnknown* device) {
+                            void** out, IUnknown* device, ID3D12PipelineState* state) {
     if (!out) return E_POINTER;
     *out = nullptr;
     CommandAllocator* command_allocator = CommandAllocator::from(allocator);
     if (!command_allocator || command_allocator->type() != type) return E_INVALIDARG;
     if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_BUNDLE)
         stub("create_command_list(non-direct type)");
-    auto* object = new GraphicsCommandList(type);  // created open, as D3D12 does
+    auto* object = new GraphicsCommandList(type, device);  // created open, as D3D12 does
+    if (state && !object->bind_pipeline(state)) {
+        object->Release();
+        return E_INVALIDARG;
+    }
     object->attach_device(device);
     return hand_out(object, riid, out);
 }
