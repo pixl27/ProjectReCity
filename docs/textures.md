@@ -19,11 +19,21 @@ field.
 stdlib-only BCPack decoder (`tools/bcpack.py`, `tools/bcpack_tables.py`,
 `tools/bcpack_tables_bptc.py`) now decodes the rANS entropy layer and rebuilds BC blocks
 for all six active modes (BC1, BC3, BC4, BC5, BC6H and BC7 — 100% of BCPack codecs in the
-corpus). Strict confirmed-history mode is the default; `--allow-provisional` enables the
-provisional and last-resort history entries, and `--history <path>` supplies locally
-calibrated BC6H/BC7 initial history JSON tables at run time (no fitted BC6H/BC7 history
-data is embedded in the repository). `rpf9dump`'s C# `TtpfReader` still uses the baseline
-zlib/raw path until ported.
+corpus). `rpf9dump ttpf <pool> <outdir>` uses the strict decoder for incomplete BC1, BC3,
+BC4, BC5, BC6H and BC7 chains. Self-contained chunks decode directly. For BC6H/BC7
+references to initial history, pass `--history <path>` after the output directory.
+The path can point to a combined JSON file or a directory containing `bc6h.json` and
+`bc7.json`. Only the tables referenced by the data are required. A missing or unconfirmed
+entry produces exit code 1 and a diagnostic naming the codec, the endpoint or index table
+and the slot. The manifest records the mip range actually written for each texture.
+Independent textures and available raw/zlib mips can still be exported. The standalone
+`ttpf_mips.py check` and `export` commands additionally accept `--allow-provisional`
+for research with provisional history.
+
+Set `RECITY_PYTHON` to the Python 3 executable for standalone use if needed. The
+`make_game.py` assets stage uses its own interpreter and refreshes older pool manifests.
+Set `RECITY_BCPACK_HISTORY` to supply a history path during that stage. With this override
+the stage rechecks pools so edits to the local tables take effect.
 
 The compact layout rule moves 206,661 2D textures into complete exports and 1,218 more into
 partial exports (`305,264` complete, `16,419` partial, `35,432` skipped under zlib/raw).
@@ -728,7 +738,12 @@ generated JSON file or directory (`bc6h.json` / `bc7.json`) is supplied at run t
 - **BC6H JSON schema (`bc6h.json` or `"bc6h"` key):** `endpointHistory` (256-list or
   index-keyed dict of `3×4` ints), `indexHistory` (16 ints), `endpointClass` and
   `indexClass` (`0` = unknown, `1` = fitted/provisional, `2` = last-resort, `3` =
-  confirmed).
+  confirmed). A calibration that establishes only part of an endpoint can supply
+  `endpointConfirmedBits` for that slot as three `[w, x, y, z]` rows, one per RGB
+  channel. Each count is the number of known leading bits in a 16-, 10-, 6- or 6-bit
+  field respectively. Explicit depths take precedence over the slot class. Strict
+  decoding checks the fields read by every external reference in its BC6H mode.
+  For example, mode 11 requires `[10, 10, 0, 0]` for each channel.
 - **BC7 JSON schema (`bc7.json` or `"bc7"` key):** `historyEndpoints`,
   `historyEndpointBits`, `historyEndpointConfirmedBits` (24 ints or `[3][2][4]`),
   `historyIndices`, `historyIndexBits`, `historyIndexConfirmedBits` (32 ints or `[2][16]`),
