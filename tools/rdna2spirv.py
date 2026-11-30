@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from io import StringIO
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -38,6 +39,7 @@ import shader_meta as _shader_meta  # noqa: E402
 
 STRUCTURED = True     # False (--dispatch-loop): every shader with branches as one loop around a switch
 WAVE64_EMULATE = False   # --wave64-emulate: wave64 compute/mesh shaders exact on any subgroup size (Gen.x_round)
+MAX_SPIRV_ID_BOUND = 0x3FFFFF  # SPIR-V's universal bound; valid IDs must be strictly below it
 
 # GFX10 buffer format codes (Mesa src/amd/registers/gfx10-rsrc.json, enum GFX10_FORMAT).
 import json as _json  # noqa: E402
@@ -6856,9 +6858,57 @@ def assemble(gen):
                 "%live = OpLabel\n         OpReturn\n         OpFunctionEnd\n")
     else:
         tail = end_lock + "         OpReturn\n         OpFunctionEnd\n"
-    return split_big_switch(no_contraction(dedupe_types(
+    asm = split_big_switch(no_contraction(dedupe_types(
         "\n".join("         " + l if not l.startswith("%") or " = " not in l else l for l in out) +
         "\n" + "\n".join(gen.body) + "\n" + tail)))
+    # spirv-as assigns these symbolic IDs densely, starting at 1, so each result adds one to the bound.
+    if asm.count(" = ") >= MAX_SPIRV_ID_BOUND:
+        asm = share_register_pointers(asm, gen.SGPRS + len(gen.parked))
+    return asm
+
+
+_ENTRY_VARS = re.compile(r"^%entry = OpLabel\n(?:%\w+ = OpVariable [^\n]+\n)+", re.M)
+_REGISTER_PTR = r"^ *(%t[0-9]+) = OpAccessChain %_ptr_Function_uint (%[sv]gpr) (%c[0-9a-f]+)\n"
+_REGISTER_PTR_DEF = re.compile(_REGISTER_PTR, re.M)
+_REGISTER_PTR_OR_REF = re.compile(_REGISTER_PTR + r"|%t[0-9]+\b", re.M)
+
+
+def share_register_pointers(asm, sgprs):
+    """Use one entry-block pointer per statically indexed register element in an oversized module.
+
+    Both Function arrays live for the whole invocation. The shared pointers dominate their uses, while loads,
+    stores and dynamically indexed accesses stay at their original execution sites.
+    """
+    entry = _ENTRY_VARS.search(asm)
+    if not entry:
+        return asm
+    start = entry.end()
+    counts = {"%vgpr": 256, "%sgpr": sgprs}
+    pointers, aliases = {}, {}
+    for match in _REGISTER_PTR_DEF.finditer(asm, start):
+        old, array, index = match.groups()
+        if int(index[2:], 16) < counts[array]:
+            key = (array, index)
+            if key not in pointers:
+                pointers[key] = f"%reg_{array[1:]}_{index[2:]}"
+            aliases[old] = pointers[key]
+    if len(pointers) == len(aliases):
+        return asm
+
+    out = StringIO()
+    out.write(asm[:start])
+    for (array, index), ptr in pointers.items():
+        out.write(f"{ptr} = OpAccessChain %_ptr_Function_uint {array} {index}\n")
+    # Stream only actual changes. A substitution over every temporary ID creates millions of useless fragments.
+    for match in _REGISTER_PTR_OR_REF.finditer(asm, start):
+        replacement = aliases.get(match[1] or match[0])
+        if replacement is not None:
+            out.write(asm[start:match.start()])
+            if match[1] is None:
+                out.write(replacement)
+            start = match.end()
+    out.write(asm[start:])
+    return out.getvalue()
 
 
 # SPIR-V caps an instruction at 65,535 words. The dispatch loop's OpSwitch has one (literal, label) pair per block,

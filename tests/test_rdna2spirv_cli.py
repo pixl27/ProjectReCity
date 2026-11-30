@@ -62,6 +62,33 @@ class CommandLine(unittest.TestCase):
                     self.assertFalse(os.path.exists(out))     # 9/8 used to write an empty index.part9.json
 
 
+class RegisterPointerSharing(unittest.TestCase):
+    def test_fallback_shares_static_pointers_across_blocks(self):
+        gen = rdna2spirv.Gen("ps")
+        gen.store_reg("vgpr", 1, gen.cu(9))
+        gen.emit("OpBranch %next")
+        gen.emit("%next = OpLabel")
+        value = gen.load_reg("vgpr", 1)
+        gen.store_reg("sgpr", 1, value)
+        index = gen.load_reg("sgpr", 1)
+        dynamic = f"{gen.tmp()} = OpAccessChain %_ptr_Function_uint %vgpr {index}"
+        gen.emit(dynamic)
+        asm = rdna2spirv.assemble(gen)
+        bound = asm.count(" = ") + 1
+        with mock.patch.object(rdna2spirv, "MAX_SPIRV_ID_BOUND", bound):
+            self.assertEqual(rdna2spirv.assemble(gen), asm)
+        with mock.patch.object(rdna2spirv, "MAX_SPIRV_ID_BOUND", bound - 1):
+            compact = rdna2spirv.assemble(gen)
+        self.assertEqual(compact.count(" = ") + 1, bound - 2)
+        for array in ("vgpr", "sgpr"):
+            pointer = f"%reg_{array}_1 = OpAccessChain %_ptr_Function_uint %{array} %c1"
+            self.assertIn(pointer, compact)
+            self.assertLess(compact.index(pointer), compact.index("OpBranch %next"))
+        self.assertIn(f"{value} = OpLoad %uint %reg_vgpr_1", compact)
+        self.assertIn(f"OpStore %reg_sgpr_1 {value}", compact)
+        self.assertGreater(compact.index(dynamic), compact.index("%next = OpLabel"))
+
+
 class ValidatedOutput(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
