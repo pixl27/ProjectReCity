@@ -6,6 +6,7 @@ No game data: stage selection uses mocks, and the packaging and discovery tests 
 """
 import io
 import os
+import shlex
 import sys
 import tempfile
 import unittest
@@ -108,8 +109,8 @@ class RuntimePackagingTest(unittest.TestCase):
     def setUp(self):
         self.root = self.enterContext(tempfile.TemporaryDirectory())
         self.build = os.path.join(self.root, "runtime", "build")
-        self.game = os.path.join(self.root, "game")
-        self.out = os.path.join(self.root, "out")
+        self.game = os.path.join(self.root, "game's & copy")
+        self.out = os.path.join(self.root, "loader's & output")
         os.makedirs(self.build)
         os.makedirs(self.game)
         self.write_artifact("gta6rt.exe", b"runtime")
@@ -118,12 +119,13 @@ class RuntimePackagingTest(unittest.TestCase):
         with open(os.path.join(self.build, name), "wb") as f:
             f.write(contents)
 
-    def package(self):
+    def package(self, image="game.exe"):
         with mock.patch.object(make_game.os, "name", "nt"), \
                 mock.patch.object(make_game, "ROOT", self.root), \
                 mock.patch.object(make_game, "run"), \
-                mock.patch.object(make_game, "log"):
-            make_game.runtime(self.game, self.out, {"expected_exe": "game.exe"})
+                mock.patch.object(make_game, "log") as log:
+            make_game.runtime(self.game, self.out, {"expected_exe": image})
+        return "\n".join(call.args[0] for call in log.call_args_list)
 
     def test_runtime_copies_executable_and_tls_host_together(self):
         self.write_artifact("gta6rt_tls_host.dll", b"TLS host")
@@ -146,20 +148,38 @@ class RuntimePackagingTest(unittest.TestCase):
         self.assertIn("gta6rt_tls_host.dll", err.getvalue())
         self.assertFalse(os.path.exists(self.out))
 
+    def test_windows_run_command_quotes_the_loader_and_manifest_image(self):
+        self.write_artifact("gta6rt_tls_host.dll", b"TLS host")
+        image = "game's & image.exe"
+        open(os.path.join(self.game, image), "wb").close()
+        output = self.package(image)
+
+        game = self.game.replace("'", "''")
+        loader = os.path.join(self.out, "gta6rt.exe").replace("'", "''")
+        image_path = os.path.join(self.game, image).replace("'", "''")
+        self.assertIn(f"Set-Location -LiteralPath '{game}'", output.splitlines())
+        self.assertIn(f"& '{loader}' --run '{image_path}'", output.splitlines())
+
+    def test_missing_manifest_image_does_not_print_a_run_command(self):
+        self.write_artifact("gta6rt_tls_host.dll", b"TLS host")
+        self.assertNotIn("--run", self.package())
+
 
 class RuntimeBuildPackagingTest(unittest.TestCase):
     def test_off_windows_copies_the_build_and_writes_a_wine_launcher(self):
         with tempfile.TemporaryDirectory() as root:
-            build, game, out = (os.path.join(root, n) for n in ("build", "game", "out"))
+            build, game, out = (os.path.join(root, n) for n in ("build", "game's & copy", "out path"))
             os.makedirs(build)
             os.makedirs(game)
+            image = "game's & image.exe"
+            open(os.path.join(game, image), "wb").close()
             for name in make_game.RUNTIME_FILES:
                 with open(os.path.join(build, name), "wb") as f:
                     f.write(name.encode())
             with mock.patch.object(make_game.os, "name", "posix"), \
                     mock.patch.object(make_game, "run") as run, \
-                    mock.patch.object(make_game, "log"):
-                make_game.runtime(game, out, {"expected_exe": "game.exe"}, build)
+                    mock.patch.object(make_game, "log") as log:
+                make_game.runtime(game, out, {"expected_exe": image}, build)
             run.assert_not_called()
             for name in make_game.RUNTIME_FILES:
                 with open(os.path.join(out, name), "rb") as f:
@@ -169,6 +189,10 @@ class RuntimeBuildPackagingTest(unittest.TestCase):
                 text = f.read()
             self.assertTrue(text.startswith("#!/bin/sh\n"))
             self.assertIn('"${WINE:-wine}" "$here/gta6rt.exe" "$@"', text)
+            command, = [line for call in log.call_args_list for line in call.args[0].splitlines()
+                        if "--run" in line]
+            self.assertTrue(command.startswith("(") and command.endswith(")"))
+            self.assertEqual(shlex.split(command[1:-1]), ["cd", game, "&&", launcher, "--run", image])
             if os.name != "nt":
                 self.assertTrue(os.access(launcher, os.X_OK))
 

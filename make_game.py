@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -286,7 +287,7 @@ def preflight(stages: list, work: str, wav: bool = False, runtime_build: str | N
         missing.append("Visual Studio 2022 with 'Desktop development with C++'")
     # The pipelines stage needs a checker the runtime stage builds (on Windows only with VULKAN_SDK set).
     # Without this check a build with shaders and pipelines spends hours before failing at the very end.
-    if "pipelines" in stages and not pipeline_check_exe():
+    if "pipelines" in stages and not pipeline_check_exe(runtime_build):
         runtime_building = "runtime" in stages and os.name == "nt" and not runtime_build
         if not runtime_building or not os.environ.get("VULKAN_SDK"):
             missing.append(pipeline_check_prerequisite(runtime_building))
@@ -707,7 +708,21 @@ def runtime(game: str, out: str, v: dict, runtime_build: str | None = None) -> N
     if not os.path.isfile(os.path.join(game, v["expected_exe"])):
         log(f"runtime: built, but {v['expected_exe']} is missing from your copy, so there is nothing to run yet.")
     else:
-        log(f"runtime: done. Start {start}")
+        game_dir = os.path.abspath(game)
+        launcher = os.path.abspath(start)
+        image = v["expected_exe"]
+        if os.name == "nt":
+            # PowerShell treats typographic single quotes as delimiters too.
+            def ps_literal(path):
+                return "'" + re.sub(r"['\u2018-\u201b]", lambda m: m[0] * 2, path) + "'"
+
+            log("runtime: done. Run in PowerShell:\n"
+                f"Set-Location -LiteralPath {ps_literal(game_dir)}\n"
+                f"& {ps_literal(launcher)} --run {ps_literal(os.path.join(game_dir, image))}")
+        else:
+            # Wine resolves the relative Windows image path from its Unix working directory.
+            log("runtime: done. Run in your shell:\n"
+                f"(cd {shlex.quote(game_dir)} && {shlex.join([launcher, '--run', image])})")
 
 
 def positive_int(text: str) -> int:
@@ -721,19 +736,20 @@ def positive_int(text: str) -> int:
     return value
 
 
-def pipeline_check_exe():
-    """vk_pipeline_check where the build puts it: runtime/build on Windows (scripts/build_runtime.ps1), the CMake
-    build folders of the README and CONTRIBUTING.md elsewhere."""
+def pipeline_check_exe(runtime_build: str | None = None):
+    """Prefer the supplied Windows build on Windows; use a native checker on other systems."""
     build = os.path.join(ROOT, "runtime", "build")
     if os.name == "nt":
         found = [os.path.join(build, "vk_pipeline_check.exe")]
+        if runtime_build:
+            found.insert(0, os.path.join(runtime_build, "vk_pipeline_check.exe"))
     else:
         found = [os.path.join(build, "linux", "vk_pipeline_check"), os.path.join(build, "vk_pipeline_check")]
     return next((p for p in found if os.path.isfile(p)), None)
 
 
-def pipelines(work: str, out: str, jobs: "int | None" = None) -> None:
-    exe = pipeline_check_exe()
+def pipelines(work: str, out: str, jobs: "int | None" = None, runtime_build: str | None = None) -> None:
+    exe = pipeline_check_exe(runtime_build)
     spirv = os.path.join(work, "shaders", "spirv")
     if not exe and os.name == "nt":
         fail("vk_pipeline_check.exe wasn't built: run the runtime stage with the Vulkan SDK installed.")
@@ -817,7 +833,7 @@ def main() -> int:
     if "runtime" in stages:
         runtime(game, out, v, runtime_build)
     if "pipelines" in stages:
-        pipelines(work, out, a.jobs)
+        pipelines(work, out, a.jobs, runtime_build)
     log(f"finished in {(time.time() - t0) / 60:.0f} min")
     return 0
 

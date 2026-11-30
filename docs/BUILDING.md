@@ -104,7 +104,10 @@ python3 -I make_game.py --runtime-build ~/Downloads/runtime-windows
 
 This copies `gta6rt.exe` and `gta6rt_tls_host.dll` into `--out` and writes a `gta6rt.sh` launcher that uses `wine`,
 or whatever `WINE` points to (for Proton, its `files/bin/wine`). The same flag also skips the runtime build on
-Windows. CI runs the loader's tests under Wine on every runtime change.
+Windows. If the game EXE is present, the runtime stage prints a command for PowerShell or a POSIX shell
+that starts the packaged loader with `--run` from the game directory. On Windows the pipelines stage looks
+for `vk_pipeline_check.exe` in `--runtime-build` first, then in `runtime/build`. Linux uses its native checker.
+CI runs the loader's tests under Wine on every runtime change.
 
 ## Troubleshooting
 
