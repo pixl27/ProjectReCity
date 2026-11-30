@@ -32,6 +32,42 @@ std::vector<uint8_t> read_file(const std::filesystem::path& p) {
 template <class T>
 T* at(uint8_t* base, uint32_t rva) { return reinterpret_cast<T*>(base + rva); }
 
+// The mapper's RVA checks assume the whole image can be read, including gaps.
+// Keep the private mapping for Windows views with inaccessible or discarded pages.
+HMODULE try_windows_exe(const std::filesystem::path& path, uint32_t size) {
+    const auto full = std::filesystem::absolute(path);
+    if (GetModuleHandleW(full.c_str())) return nullptr;
+    HMODULE exe = LoadLibraryExW(full.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!exe) return nullptr;
+    const auto base = reinterpret_cast<uintptr_t>(exe);
+    for (uintptr_t p = base; p - base < size;) {
+        MEMORY_BASIC_INFORMATION page{};
+        if (!VirtualQuery(reinterpret_cast<void*>(p), &page, sizeof(page)) || page.AllocationBase != exe ||
+            page.State != MEM_COMMIT || (page.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
+            (page.Protect & 0xffu) == PAGE_EXECUTE) {
+            FreeLibrary(exe);
+            return nullptr;
+        }
+        p = reinterpret_cast<uintptr_t>(page.BaseAddress) + page.RegionSize;
+    }
+    return exe;
+}
+
+// The system view already has final section protections. Each aligned PE field
+// fits on one page, so restoring the saved protection covers exactly that page.
+template<class T>
+void write_image_field(Module& m, T* field, T value) {
+    if (!m.windows_executable) { *field = value; return; }
+    DWORD previous = 0;
+    if (reinterpret_cast<uintptr_t>(field) % alignof(T) ||
+        !VirtualProtect(field, sizeof(T), PAGE_READWRITE, &previous))
+        throw std::runtime_error(m.name + ": cannot write executable binding or TLS index");
+    *field = value;
+    DWORD ignored = 0;
+    if (!VirtualProtect(field, sizeof(T), previous, &ignored))
+        throw std::runtime_error(m.name + ": cannot restore executable page protection");
+}
+
 // Every RVA followed below comes out of the image itself, so each one is checked first. A truncated or corrupt
 // image then fails with a message instead of reading, writing or protecting memory outside its allocation.
 void require_range(const std::string& name, uint64_t rva, uint64_t len, uint32_t image_size, const char* what) {
@@ -151,7 +187,13 @@ Loader::Loader(std::filesystem::path game_dir) : game_dir_(std::move(game_dir)) 
 
 Loader::~Loader() {
     shims::remove_module_lookup(this);
-    for (auto* m : order_) {
+    unload_since(0);
+}
+
+void Loader::unload_since(size_t first) {
+    while (order_.size() > first) {
+        Module* m = order_.back();
+        order_.pop_back();
         // TLS state must go away before the image and its TLS block are unmapped.
         if (m->tls_index != kNoTlsIndex) {
             // Only the loading thread has this module installed; other threads must uninstall for themselves before
@@ -161,22 +203,32 @@ Loader::~Loader() {
             g_tls_slot_owner.compare_exchange_strong(owner, nullptr);
         }
         // Before the image is freed: a stale table would let a later stack walk read unmapped memory.
-        if (m->function_table) RtlDeleteFunctionTable(static_cast<PRUNTIME_FUNCTION>(m->function_table));
+        if (m->function_table && !m->windows_executable)
+            RtlDeleteFunctionTable(static_cast<PRUNTIME_FUNCTION>(m->function_table));
         if (m->tls_block) VirtualFree(m->tls_block, 0, MEM_RELEASE);
-        if (m->base) VirtualFree(m->base, 0, MEM_RELEASE);
+        if (m->windows_executable) FreeLibrary(reinterpret_cast<HMODULE>(m->base));
+        else if (m->base) VirtualFree(m->base, 0, MEM_RELEASE);
+        by_name_.erase(lower(m->name));
         delete m;
     }
 }
 
-Module& Loader::load(const std::filesystem::path& image) {
+Module& Loader::load(const std::filesystem::path& image, bool windows_exe_for_eh) {
     std::string key = lower(image.filename().string());
     if (auto it = by_name_.find(key); it != by_name_.end()) return *it->second;
-    Module& m = map_image(image);
-    bind_imports(m);  // loads every bundled module m imports first, so they land in init_order_ before m
-    protect_sections(m);
-    register_unwind(m);
-    init_order_.push_back(&m);
-    return m;
+    const auto first = order_.size(), initialized = init_order_.size();
+    try {
+        Module& m = map_image(image, windows_exe_for_eh);
+        bind_imports(m);  // dependencies land in init_order_ before m
+        if (!m.windows_executable) protect_sections(m);
+        register_unwind(m);
+        init_order_.push_back(&m);
+        return m;
+    } catch (...) {
+        init_order_.resize(initialized);
+        unload_since(first);
+        throw;
+    }
 }
 
 // x64 has no frame-pointer chain to fall back on: without its .pdata registered, an exception raised in (or passing
@@ -211,7 +263,7 @@ void Loader::register_unwind(Module& m) {
         if (info > m.size || m.size - info < 4) reject(i, "has unwind data outside the image");
         previous_end = f.EndAddress;
     }
-    if (!RtlAddFunctionTable(table, count, reinterpret_cast<DWORD64>(m.base)))
+    if (!m.windows_executable && !RtlAddFunctionTable(table, count, reinterpret_cast<DWORD64>(m.base)))
         throw std::runtime_error(m.name + ": RtlAddFunctionTable failed");
     m.function_table = table;
     m.function_count = count;
@@ -242,7 +294,14 @@ void Loader::initialise(Module& m) {
     m.initialised = true;
 }
 
-Module& Loader::map_image(const std::filesystem::path& path) {
+Module& Loader::map_image(const std::filesystem::path& path, bool windows_exe_for_eh) {
+    // Keep the inspected file stable until Windows opens it. Its EXE/DLL distinction
+    // determines whether LoadLibraryEx runs initializers.
+    struct FileLock {
+        HANDLE file;
+        ~FileLock() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
+    } lock{windows_exe_for_eh ? CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr) : INVALID_HANDLE_VALUE};
     auto file = read_file(path);
     const std::string name = path.filename().string();
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(file.data());
@@ -273,8 +332,18 @@ Module& Loader::map_image(const std::filesystem::path& path) {
     by_name_[lower(m->name)] = m;
     order_.push_back(m);
 
-    m->base = static_cast<uint8_t*>(
-        VirtualAlloc(reinterpret_cast<void*>(oh.ImageBase), oh.SizeOfImage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    // Windows maps a desktop EXE without binding its imports or running its entry point.
+    // Its image base is then visible to the MSVC runtime when decoding relative ThrowInfo.
+    // The normal runtime binding and explicit initialization below still apply.
+    if (lock.file != INVALID_HANDLE_VALUE && !(nt->FileHeader.Characteristics & IMAGE_FILE_DLL) &&
+        (oh.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI || oh.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI)) {
+        m->base = reinterpret_cast<uint8_t*>(try_windows_exe(path, m->size));
+        m->windows_executable = m->base != nullptr;
+    }
+
+    if (!m->base)
+        m->base = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(oh.ImageBase), oh.SizeOfImage,
+                                                      MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!m->base) {
         auto& relocs = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
         if (!relocs.Size)
@@ -283,7 +352,7 @@ Module& Loader::map_image(const std::filesystem::path& path) {
         if (!m->base) throw std::runtime_error(m->name + ": VirtualAlloc failed");
     }
 
-    std::memcpy(m->base, file.data(), oh.SizeOfHeaders);
+    if (!m->windows_executable) std::memcpy(m->base, file.data(), oh.SizeOfHeaders);
     auto* sec = IMAGE_FIRST_SECTION(nt);
     for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
         uint32_t n = std::min(sec->SizeOfRawData, sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData);
@@ -291,7 +360,7 @@ Module& Loader::map_image(const std::filesystem::path& path) {
         if (sec->PointerToRawData > file.size() || n > file.size() - sec->PointerToRawData)
             throw std::runtime_error(m->name + ": section " + std::to_string(i) + " reads past the end of the file");
         require_range(m->name, sec->VirtualAddress, n, m->size, "a section's data");
-        std::memcpy(m->base + sec->VirtualAddress, file.data() + sec->PointerToRawData, n);
+        if (!m->windows_executable) std::memcpy(m->base + sec->VirtualAddress, file.data() + sec->PointerToRawData, n);
     }
 
     int64_t delta = reinterpret_cast<int64_t>(m->base) - static_cast<int64_t>(oh.ImageBase);
@@ -303,7 +372,8 @@ Module& Loader::map_image(const std::filesystem::path& path) {
         auto* block = at<IMAGE_BASE_RELOCATION>(m->base, dir.VirtualAddress);
         auto* end = reinterpret_cast<uint8_t*>(block) + dir.Size;
         while (reinterpret_cast<uint8_t*>(block) < end) {
-            if (block->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) ||
+            if (static_cast<size_t>(end - reinterpret_cast<uint8_t*>(block)) < sizeof(IMAGE_BASE_RELOCATION) ||
+                block->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) ||
                 reinterpret_cast<uint8_t*>(block) + block->SizeOfBlock > end)
                 throw std::runtime_error(m->name + ": a relocation block doesn't fit the relocation table");
             auto* entries = reinterpret_cast<uint16_t*>(block + 1);
@@ -313,7 +383,7 @@ Module& Loader::map_image(const std::filesystem::path& path) {
                 if (type == IMAGE_REL_BASED_DIR64) {
                     require_range(m->name, static_cast<uint64_t>(block->VirtualAddress) + off, sizeof(uint64_t), m->size,
                                   "a relocation");
-                    *at<uint64_t>(m->base, block->VirtualAddress + off) += delta;
+                    if (!m->windows_executable) *at<uint64_t>(m->base, block->VirtualAddress + off) += delta;
                 } else if (type == IMAGE_REL_BASED_HIGHLOW) {
                     // A 32-bit absolute address (code built /LARGEADDRESSAWARE:NO), which the x64 Windows loader
                     // also applies. Where the new address no longer fits in 32 bits, Windows would truncate it; the
@@ -321,10 +391,12 @@ Module& Loader::map_image(const std::filesystem::path& path) {
                     require_range(m->name, static_cast<uint64_t>(block->VirtualAddress) + off, sizeof(uint32_t),
                                   m->size, "a relocation");
                     auto* slot = at<uint32_t>(m->base, block->VirtualAddress + off);
-                    const int64_t moved = static_cast<int64_t>(*slot) + delta;
+                    // Windows has already applied the low 32 bits of the delta to its view.
+                    const uint32_t original = m->windows_executable ? *slot - static_cast<uint32_t>(delta) : *slot;
+                    const int64_t moved = static_cast<int64_t>(original) + delta;
                     if (moved < 0 || moved > 0xFFFFFFFFll)
                         throw std::runtime_error(m->name + ": a 32-bit (HIGHLOW) relocation does not fit at this base");
-                    *slot = static_cast<uint32_t>(moved);
+                    if (!m->windows_executable) *slot = static_cast<uint32_t>(moved);
                 } else if (type != IMAGE_REL_BASED_ABSOLUTE) {
                     throw std::runtime_error(m->name + ": unsupported relocation type " + std::to_string(type));
                 }
@@ -381,10 +453,8 @@ void Loader::initialize_tls(Module& m) {
     m.tls_raw_size = static_cast<uint32_t>(raw);
     m.tls_zero_fill = tls->SizeOfZeroFill;
     m.tls_block_size = static_cast<uint32_t>(total);
-    // The index lives in a writable section and protect_sections() has not run yet, so the write needs no
-    // VirtualProtect dance.
-    if (index_rva) *reinterpret_cast<uint32_t*>(m.base + index_rva) = index;
     try {
+        if (index_rva) write_image_field(m, at<uint32_t>(m.base, static_cast<uint32_t>(index_rva)), uint32_t(index));
         install_tls_for_thread(m);
     } catch (...) {
         m.tls_index = kNoTlsIndex;
@@ -590,8 +660,9 @@ void Loader::bind_imports(Module& m) {
                 require_range(m.name, hint, sizeof(uint16_t), m.size, "an import name");
                 name = read_string(m.name, m.base, m.size, hint + sizeof(uint16_t), "an import name");
             }
-            at<IMAGE_THUNK_DATA64>(m.base, static_cast<uint32_t>(iat_rva))->u1.Function =
-                reinterpret_cast<uint64_t>(resolve(m, dll, name, ord, by_ord));
+            const auto target = reinterpret_cast<uint64_t>(resolve(m, dll, name, ord, by_ord));
+            auto* slot = at<IMAGE_THUNK_DATA64>(m.base, static_cast<uint32_t>(iat_rva));
+            write_image_field(m, &slot->u1.Function, target);
         }
     };
 

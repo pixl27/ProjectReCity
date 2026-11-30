@@ -33,6 +33,7 @@ struct Module {
     uint32_t entry_rva = 0;
     bool relocated = false;
     bool initialised = false;
+    bool windows_executable = false;  // Windows owns the primary EXE image and its unwind table.
 
     // The image's exception directory (.pdata), registered with RtlAddFunctionTable by load() so that exception
     // dispatch and stack walks can unwind through its frames. Removed when the loader is destroyed.
@@ -71,7 +72,8 @@ public:
 
     // Loads an image and (recursively) the bundled modules it imports. Throws std::runtime_error on failure.
     // Static TLS is installed here, before any image code can run; initialise() does not install it again.
-    Module& load(const std::filesystem::path& image);
+    // The opt-in Windows EXE view gives desktop MSVC exception metadata a system-visible image base.
+    Module& load(const std::filesystem::path& image, bool windows_exe_for_eh = false);
 
     const std::vector<Module*>& modules() const { return order_; }
 
@@ -100,7 +102,8 @@ public:
 
 private:
     void initialise(Module& m);
-    Module& map_image(const std::filesystem::path& path);
+    Module& map_image(const std::filesystem::path& path, bool windows_exe_for_eh);
+    void unload_since(size_t first);
     void initialize_tls(Module& m);
     void bind_imports(Module& m);
     void* resolve(Module& m, const std::string& dll, const std::string& name, uint16_t ordinal, bool by_ordinal);
