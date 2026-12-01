@@ -17,10 +17,12 @@
 
 namespace rt::d3d12 {
 
+struct VulkanDeviceInfo;
+
 // `device` (optional) is what the object's GetDevice returns; the object holds a reference to it.
 HRESULT create_command_queue(recity::VulkanContext& context, VkQueue queue, std::uint32_t queue_family,
                              const D3D12_COMMAND_QUEUE_DESC& desc, REFIID riid, void** out,
-                             IUnknown* device = nullptr);
+                             IUnknown* device = nullptr, const VulkanDeviceInfo* device_info = nullptr);
 HRESULT create_command_allocator(D3D12_COMMAND_LIST_TYPE type, REFIID riid, void** out, IUnknown* device = nullptr);
 HRESULT create_command_list(D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* allocator, REFIID riid,
                             void** out, IUnknown* device = nullptr);
@@ -63,7 +65,28 @@ struct VulkanDeviceInfo {
     bool pipeline_statistics_query = false;
     // VK_EXT_image_view_min_lod and its minLod feature are enabled on the logical device.
     bool image_view_min_lod = false;
+    bool desktop_swapchain = false;
+    bool desktop_validation_messages = false;
+    // Name of the enabled swapchain maintenance extension with its present-fence feature.
+    const char* desktop_present_fence_extension = nullptr;
 };
+
+struct DesktopPresenter;
+HRESULT create_desktop_presenter(ID3D12CommandQueue* queue, HWND window, UINT width, UINT height,
+                                 DesktopPresenter** out);
+HRESULT desktop_present(DesktopPresenter* presenter, ID3D12Resource* back_buffer);
+void destroy_desktop_presenter(DesktopPresenter* presenter);
+// The queue holds its owning device alive, including this context and device description.
+const VulkanDeviceInfo* desktop_queue_binding(ID3D12CommandQueue* queue, recity::VulkanContext*& context);
+struct DesktopQueueResult {
+    VkResult submit = VK_ERROR_UNKNOWN;
+    VkResult present = VK_SUCCESS;
+    std::uint32_t queued_waits = 0;
+};
+DesktopQueueResult submit_desktop_frame(ID3D12CommandQueue* queue, const VkSubmitInfo& transfer, VkFence fence,
+                                       PFN_vkQueuePresentKHR present, const VkPresentInfoKHR& presentation);
+// Private COM identity check, including non-DIRECT queues and devices without a presentation backend.
+bool is_runtime_command_queue(IUnknown* object);
 
 // A Vulkan-backed ID3D12Device (PC ABI, up to ID3D12Device11) on caller-owned Vulkan objects, which must outlive
 // the device and every object it created. Wrap it in rt::d3d12_xs::create_device_proxy for the Xbox ABI.

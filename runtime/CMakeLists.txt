@@ -675,8 +675,30 @@ if(TARGET Vulkan::Headers)
 
     # The loader can create this device instead of the host's (D3D12XboxCreateDevice, RECITY_D3D12=vulkan).
     if(TARGET gta6rt)
-      target_link_libraries(gta6rt PRIVATE gta6rt_d3d12_com)
+      target_sources(gta6rt PRIVATE shims/dxgi_desktop.cpp)
+      target_sources(gta6rt_d3d12_com PRIVATE shims/d3d12_desktop_present.cpp)
+      target_link_libraries(gta6rt_d3d12_com PRIVATE user32)
+      target_link_libraries(gta6rt PRIVATE gta6rt_d3d12_com dxgi)
       target_compile_definitions(gta6rt PRIVATE RECITY_VULKAN_DEVICE)
+      if(BUILD_TESTING)
+        # The PE loader resolves the Xbox factory. The guest only needs an import library at link time.
+        set(guest_d3d12_lib "${CMAKE_CURRENT_BINARY_DIR}/d3d12_xs_fixture.lib")
+        add_custom_command(OUTPUT "${guest_d3d12_lib}"
+          COMMAND "${CMAKE_AR}" /nologo /machine:x64
+                  "/def:${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/d3d12_xs_fixture.def" "/out:${guest_d3d12_lib}"
+          DEPENDS test/fixtures/d3d12_xs_fixture.def VERBATIM)
+        add_executable(tiny_gpu_gate test/fixtures/tiny_gpu_gate.cpp "${guest_d3d12_lib}")
+        target_link_libraries(tiny_gpu_gate PRIVATE "${guest_d3d12_lib}" dxgi user32)
+        add_executable(tiny_gpu_gate_native test/fixtures/tiny_gpu_gate.cpp)
+        target_compile_definitions(tiny_gpu_gate_native PRIVATE TINY_GPU_NATIVE)
+        target_link_libraries(tiny_gpu_gate_native PRIVATE d3d12 dxgi user32)
+        set(gate_runner Python3::Interpreter -I "${CMAKE_CURRENT_SOURCE_DIR}/../tests/run_guest_two_frame_gate.py"
+            "$<TARGET_FILE:gta6rt>" "$<TARGET_FILE:tiny_gpu_gate>" "$<TARGET_FILE:tiny_gpu_gate_native>")
+        add_test(NAME run_guest_two_frame_gate COMMAND ${gate_runner})
+        add_test(NAME run_guest_two_frame_desktop COMMAND ${gate_runner} --desktop)
+        set_tests_properties(run_guest_two_frame_gate run_guest_two_frame_desktop
+                             PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 LABELS native-windows)
+      endif()
     endif()
     # bvh_builder_test can put the package's XboxBvhBuilder on this device too (RECITY_BVH_DEVICE=vulkan).
     if(TARGET bvh_builder_test)

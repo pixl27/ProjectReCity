@@ -5,6 +5,7 @@
 // generated stub that reports itself once. See docs/d3d12_vulkan.md section 4.1/4.2 for what each answer means and
 // what is still open.
 #include "d3d12_com.h"
+#include <vulkan/vulkan_win32.h>
 
 #include "d3d12_stubs.h"  // generated
 #include "d3d12_com_object.h"
@@ -1309,6 +1310,15 @@ public:
             !device_properties || !queue_families)
             return;
         memory_properties(info.physical, &state_.memory);
+        const auto device_properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+            info.get_instance_proc(info.instance, "vkGetPhysicalDeviceProperties2"));
+        if (device_properties2) {
+            VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+            VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
+            device_properties2(info.physical, &properties);
+            static_assert(sizeof(adapter_luid_) == sizeof(id.deviceLUID));
+            if (id.deviceLUIDValid) std::memcpy(&adapter_luid_, id.deviceLUID, sizeof(adapter_luid_));
+        }
         {
             char text[4] = {};
             size_t length = 0;
@@ -1418,6 +1428,14 @@ public:
     void set_outer(IUnknown* outer) { outer_ = outer; }
 
     UINT STDMETHODCALLTYPE GetNodeCount() override { return 1; }
+#if defined(_MSC_VER) || !defined(_WIN32)
+    LUID STDMETHODCALLTYPE GetAdapterLuid() override { return adapter_luid_; }
+#else
+    LUID* STDMETHODCALLTYPE GetAdapterLuid(LUID* result) override {
+        *result = adapter_luid_;
+        return result;
+    }
+#endif
     HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override { return S_OK; }
 
     // Residency and power (D3D-33, docs/d3d12_vulkan.md section 4.1). Vulkan has no residency API: memory from
@@ -1477,7 +1495,7 @@ public:
         // Copy and compute queues share the one graphics VkQueue for now (section 8.2, question 12).
         if (desc->Type != D3D12_COMMAND_LIST_TYPE_DIRECT) log_once("command queue type on the direct VkQueue:", desc->Type);
         return d3d12_trace::result(method, create_command_queue(*state_.context, state_.info.queue, state_.info.queue_family, *desc, riid, out,
-                                    identity()));
+                                    identity(), &state_.info));
     }
 
     HRESULT STDMETHODCALLTYPE CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE type, REFIID riid, void** out) override {
@@ -2794,6 +2812,7 @@ private:
     }
 
     DeviceState state_;
+    LUID adapter_luid_{};
     OwnedRuntime owned_;
     IUnknown* outer_ = nullptr;  // the Xbox-ABI proxy, which owns a reference to this device
 };
@@ -2897,7 +2916,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out) {
                              : nullptr;
     if (!get) {
         std::fprintf(stderr, "[rt] d3d12: vulkan-1.dll not found\n");
-        return E_FAIL;
+        return library ? E_FAIL : DXGI_ERROR_NOT_FOUND;
     }
     const auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(get(nullptr, "vkCreateInstance"));
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -2905,6 +2924,41 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out) {
     app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     instance_info.pApplicationInfo = &app;
+    // The device is created before DXGI receives the HWND. Keep headless Vulkan drivers usable.
+    std::vector<const char*> surface_extensions;
+    bool surface_maintenance_ext = false;
+#ifdef VK_KHR_swapchain_maintenance1
+    bool surface_maintenance_khr = false;
+#endif
+    bool enable_debug_messages = false;
+    const auto list_extensions = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+        get(nullptr, "vkEnumerateInstanceExtensionProperties"));
+    std::uint32_t surface_count = 0;
+    if (list_extensions && list_extensions(nullptr, &surface_count, nullptr) == VK_SUCCESS) {
+        std::vector<VkExtensionProperties> available(surface_count);
+        const auto supports = [&](const char* name) {
+            return std::any_of(available.begin(), available.end(), [&](const auto& e) {
+                return !std::strcmp(e.extensionName, name);
+            });
+        };
+        if (list_extensions(nullptr, &surface_count, available.data()) == VK_SUCCESS &&
+            supports(VK_KHR_SURFACE_EXTENSION_NAME) && supports(VK_KHR_WIN32_SURFACE_EXTENSION_NAME)) {
+            surface_extensions = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+            enable_debug_messages = supports(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+            if (supports(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) {
+                surface_maintenance_ext = supports(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+#ifdef VK_KHR_swapchain_maintenance1
+                surface_maintenance_khr = supports(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+                if (surface_maintenance_khr)
+                    surface_extensions.push_back(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+#endif
+                if (surface_maintenance_ext)
+                    surface_extensions.push_back(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+                if (surface_extensions.size() > 2)
+                    surface_extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+            }
+        }
+    }
     const char* layer = "VK_LAYER_KHRONOS_validation";
     const VkValidationFeatureEnableEXT sync_validation = VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT;
     VkValidationFeaturesEXT validation_features{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
@@ -2916,34 +2970,43 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out) {
         instance_info.pNext = &validation_features;
         instance_info.enabledLayerCount = 1;
         instance_info.ppEnabledLayerNames = &layer;
+        if (enable_debug_messages) surface_extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     }
+    instance_info.enabledExtensionCount = static_cast<std::uint32_t>(surface_extensions.size());
+    instance_info.ppEnabledExtensionNames = surface_extensions.data();
     OwnedRuntime owned{};
-    if (create_instance(&instance_info, nullptr, &owned.instance) != VK_SUCCESS) {
-        std::fprintf(stderr, "[rt] d3d12: vkCreateInstance (Vulkan 1.3) failed\n");
-        return E_FAIL;
+    const VkResult created = create_instance(&instance_info, nullptr, &owned.instance);
+    if (created != VK_SUCCESS) {
+        std::fprintf(stderr, "[rt] d3d12: vkCreateInstance (Vulkan 1.3) failed (%d)\n", int(created));
+        return created == VK_ERROR_INCOMPATIBLE_DRIVER ? DXGI_ERROR_NOT_FOUND : E_FAIL;
     }
     owned.destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(get(owned.instance, "vkDestroyInstance"));
-    const auto fail = [&](const char* why) {
+    const auto fail = [&](const char* why, HRESULT error = E_FAIL) {
         std::fprintf(stderr, "[rt] d3d12: %s\n", why);
         owned.destroy_instance(owned.instance, nullptr);
-        return E_FAIL;
+        return error;
     };
 
 #define RECITY_INSTANCE(name) const auto name = reinterpret_cast<PFN_##name>(get(owned.instance, #name))
     RECITY_INSTANCE(vkEnumeratePhysicalDevices);
     RECITY_INSTANCE(vkGetPhysicalDeviceProperties);
     RECITY_INSTANCE(vkGetPhysicalDeviceQueueFamilyProperties);
+    RECITY_INSTANCE(vkGetPhysicalDeviceWin32PresentationSupportKHR);
     RECITY_INSTANCE(vkGetPhysicalDeviceFeatures2);
     RECITY_INSTANCE(vkEnumerateDeviceExtensionProperties);
     RECITY_INSTANCE(vkCreateDevice);
     RECITY_INSTANCE(vkGetDeviceProcAddr);
 #undef RECITY_INSTANCE
     std::uint32_t count = 0;
-    vkEnumeratePhysicalDevices(owned.instance, &count, nullptr);
+    if (vkEnumeratePhysicalDevices(owned.instance, &count, nullptr) != VK_SUCCESS)
+        return fail("could not enumerate Vulkan physical devices");
     std::vector<VkPhysicalDevice> physicals(count);
-    vkEnumeratePhysicalDevices(owned.instance, &count, physicals.data());
+    if (count && vkEnumeratePhysicalDevices(owned.instance, &count, physicals.data()) != VK_SUCCESS)
+        return fail("could not read Vulkan physical devices");
+    physicals.resize(count);
     VulkanDeviceInfo info{};
     info.get_instance_proc = get;
+    info.desktop_validation_messages = instance_info.enabledLayerCount == 1 && enable_debug_messages;
     info.instance = owned.instance;
     info.separate_depth_stencil_layouts = true;
     VkPhysicalDeviceProperties chosen{};
@@ -2966,22 +3029,33 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out) {
         vkGetPhysicalDeviceQueueFamilyProperties(candidate, &family_count, nullptr);
         std::vector<VkQueueFamilyProperties> families(family_count);
         vkGetPhysicalDeviceQueueFamilyProperties(candidate, &family_count, families.data());
+        std::uint32_t graphics_family = UINT32_MAX;
+        bool supports_desktop = false;
         for (std::uint32_t i = 0; i < family_count; ++i) {
             if (!(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
+            if (graphics_family == UINT32_MAX) graphics_family = i;
+            if (instance_info.enabledExtensionCount && vkGetPhysicalDeviceWin32PresentationSupportKHR &&
+                vkGetPhysicalDeviceWin32PresentationSupportKHR(candidate, i)) {
+                graphics_family = i;
+                supports_desktop = true;
+                break;
+            }
+        }
+        if (graphics_family != UINT32_MAX) {
             if (!info.physical || props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
                 info.physical = candidate;
-                info.queue_family = i;
+                info.queue_family = graphics_family;
+                info.desktop_swapchain = supports_desktop;
                 chosen = props;
                 chosen_bc = bc;
                 chosen_features = features.features;
                 chosen12 = f12;
             }
-            break;
         }
     }
     if (!info.physical)
         return fail("no Vulkan 1.3 GPU with dynamicRendering, synchronization2, timelineSemaphore and "
-                    "separateDepthStencilLayouts");
+                    "separateDepthStencilLayouts", DXGI_ERROR_NOT_FOUND);
 
     // VK_EXT_conditional_rendering for SetPredication, when the GPU has it (optional: docs/d3d12_vulkan.md 4.7).
     VkPhysicalDeviceConditionalRenderingFeaturesEXT conditional{
@@ -3086,6 +3160,34 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out) {
     device_info.pQueueCreateInfos = &queue_info;
     device_info.pEnabledFeatures = &enable;
     std::vector<const char*> device_extensions;
+    const auto supports_device_extension = [&](const char* name) {
+        return std::any_of(extensions.begin(), extensions.end(),
+            [&](const auto& e) { return !std::strcmp(e.extensionName, name); });
+    };
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
+    info.desktop_swapchain = info.desktop_swapchain && supports_device_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    if (info.desktop_swapchain) {
+        device_extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+        const char* maintenance_extension = nullptr;
+#ifdef VK_KHR_swapchain_maintenance1
+        if (surface_maintenance_khr && supports_device_extension(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME))
+            maintenance_extension = VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
+#endif
+        if (!maintenance_extension && surface_maintenance_ext &&
+            supports_device_extension(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME))
+            maintenance_extension = VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
+        if (maintenance_extension) {
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &maintenance};
+            vkGetPhysicalDeviceFeatures2(info.physical, &query);
+            if (maintenance.swapchainMaintenance1) {
+                maintenance.pNext = enable13.pNext;
+                enable13.pNext = &maintenance;
+                device_extensions.push_back(maintenance_extension);
+                info.desktop_present_fence_extension = maintenance_extension;
+            }
+        }
+    }
     if (info.image_view_min_lod) device_extensions.push_back(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
     if (info.conditional_rendering) device_extensions.push_back(conditional_extension);
     if (info.host_image_copy) device_extensions.push_back(host_image_copy_name);

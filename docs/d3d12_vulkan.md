@@ -1210,6 +1210,24 @@ mapped stages/accesses, and if no single layout serves all uses, use `GENERAL` a
 
 ### 4.5 Swapchain and present
 
+The Windows desktop path accepts a guest DIRECT queue and a windowed two-buffer RGBA8
+flip-discard swapchain. The presenter uses two command buffers with their own acquire semaphores
+and transfer fences. Each swapchain image has its own render-finished semaphore. Reusing the
+oldest slot waits for its transfer. The copy consumes waits pending on the guest's DIRECT
+queue. An explicit pending wait may block the presenting thread until the producer reaches
+that fence value. Shutdown drains captures in submission order. When the driver exposes
+swapchain maintenance1, shutdown also waits for each outstanding presentation fence. Older
+drivers use a queue-idle fallback during teardown. Set `RECITY_PRESENT_CAPTURE` to a file
+path to capture each image as tightly packed RGBA8 before presentation.
+
+On Windows, `run_guest_two_frame_gate` submits two command lists behind a closed fence through
+`gta6rt --run`, then compares both readbacks with native D3D12 on the same adapter and a CPU
+reference. Set `RECITY_TEST_DESKTOP_PRESENT=1` in an interactive session to also run
+`run_guest_two_frame_desktop` for one, three and sixty numbered frames. A second DIRECT
+queue signals a fence before each present. The test checks the waits submitted to Vulkan,
+the final fence value and every captured pixel.
+These fixtures exercise desktop DXGI. Xbox `PresentX` and frame events still need verification.
+
 The game package does not include `dxgi.dll`, so the executable imports it from the system (or from the GDK).
 That import must be shimmed. The shim provides:
 

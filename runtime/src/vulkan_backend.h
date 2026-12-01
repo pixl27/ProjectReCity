@@ -356,11 +356,47 @@ public:
     // ID3D12CommandQueue::Signal: the fence reaches `value` after all work submitted so far.
     bool signal(VkSemaphore fence, std::uint64_t value) { return submit(VK_NULL_HANDLE, fence, value); }
 
-    // ID3D12CommandQueue::Wait: later submissions wait for the fence. A wait in a Vulkan batch only holds back that
-    // batch, so it is kept and attached to the next submission.
+    // ID3D12CommandQueue::Wait: keep the wait until this queue next submits work. The Vulkan wait's stage mask
+    // covers that submission and commands later in submission order.
     void wait(VkSemaphore fence, std::uint64_t value) {
         waits_.push_back(fence);
         wait_values_.push_back(value);
+    }
+
+    // A WSI binary semaphore cannot be waited on by Present while it depends on an unsubmitted
+    // timeline signal. Wait for deferred values on the host without holding the shared VkQueue lock.
+    VkResult await_external_waits() {
+        if (waits_.empty()) return VK_SUCCESS;
+        VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wait.semaphoreCount = static_cast<std::uint32_t>(waits_.size());
+        wait.pSemaphores = waits_.data();
+        wait.pValues = wait_values_.data();
+        return context_.vk.vkWaitSemaphores(context_.device(), &wait, UINT64_MAX);
+    }
+
+    // The caller holds submit_mutex() across this transfer and its presentation. Prepend the originating
+    // D3D12 queue's timeline waits in the same submission, ahead of the transfer's binary WSI wait.
+    VkResult submit_external(const VkSubmitInfo& transfer, VkFence fence, std::uint32_t& queued_waits) {
+        queued_waits = 0;
+        if (waits_.empty()) return context_.vk.vkQueueSubmit(queue_, 1, &transfer, fence);
+
+        const auto count = static_cast<std::uint32_t>(waits_.size());
+        const std::vector<VkPipelineStageFlags> stages(count, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        timeline.waitSemaphoreValueCount = count;
+        timeline.pWaitSemaphoreValues = wait_values_.data();
+        VkSubmitInfo timeline_wait{VK_STRUCTURE_TYPE_SUBMIT_INFO, &timeline};
+        timeline_wait.waitSemaphoreCount = count;
+        timeline_wait.pWaitSemaphores = waits_.data();
+        timeline_wait.pWaitDstStageMask = stages.data();
+        const VkSubmitInfo batches[]{timeline_wait, transfer};
+        const VkResult result = context_.vk.vkQueueSubmit(queue_, 2, batches, fence);
+        if (result == VK_SUCCESS) {
+            queued_waits = count;
+            waits_.clear();
+            wait_values_.clear();
+        }
+        return result;
     }
 
     bool idle() {

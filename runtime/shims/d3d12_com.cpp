@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <set>
 #include <string>
 #include <thread>
@@ -542,8 +543,8 @@ public:
     static constexpr GUID kTag{0xe1a85d76, 0x0b3f, 0x4c29, {0xa7, 0xd4, 0x58, 0xf2, 0xc6, 0xe0, 0xb9, 0x13}};
 
     CommandQueue(recity::VulkanContext& context, VkQueue queue, std::uint32_t family,
-                 const D3D12_COMMAND_QUEUE_DESC& desc)
-        : desc_(desc), context_(context), queue_(context, queue, family) {}
+                 const D3D12_COMMAND_QUEUE_DESC& desc, const VulkanDeviceInfo* device_info)
+        : desc_(desc), context_(context), queue_(context, queue, family), device_info_(device_info) {}
 
     bool ok() const { return queue_.ok(); }
     recity::ReplayResult last_result() const { return last_result_; }
@@ -623,21 +624,46 @@ public:
 
     static CommandQueue* from(IUnknown* object) { return Child::from<CommandQueue>(object); }
 
+    const VulkanDeviceInfo* desktop_binding(recity::VulkanContext*& context) const {
+        if (desc_.Type != D3D12_COMMAND_LIST_TYPE_DIRECT || !device_info_ || !device_info_->desktop_swapchain)
+            return nullptr;
+        context = &context_;
+        return device_info_;
+    }
+
+    DesktopQueueResult submit_desktop_frame(const VkSubmitInfo& transfer, VkFence fence,
+                                            PFN_vkQueuePresentKHR present, const VkPresentInfoKHR& presentation) {
+        std::lock_guard queue_lock(mutex_);
+        DesktopQueueResult result;
+        result.submit = queue_.await_external_waits();
+        if (result.submit != VK_SUCCESS) return result;
+        std::lock_guard submit_lock(context_.submit_mutex());
+        try {
+            result.submit = queue_.submit_external(transfer, fence, result.queued_waits);
+        } catch (const std::bad_alloc&) {
+            result.submit = VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        if (result.submit == VK_SUCCESS) result.present = present(device_info_->queue, &presentation);
+        return result;
+    }
+
 private:
     D3D12_COMMAND_QUEUE_DESC desc_;
     recity::VulkanContext& context_;
     std::mutex mutex_;
     recity::VulkanQueue queue_;
+    const VulkanDeviceInfo* device_info_;
     recity::ReplayResult last_result_ = recity::ReplayResult::success;
 };
 
 }  // namespace
 
 HRESULT create_command_queue(recity::VulkanContext& context, VkQueue queue, std::uint32_t queue_family,
-                             const D3D12_COMMAND_QUEUE_DESC& desc, REFIID riid, void** out, IUnknown* device) {
+                             const D3D12_COMMAND_QUEUE_DESC& desc, REFIID riid, void** out, IUnknown* device,
+                             const VulkanDeviceInfo* device_info) {
     if (!out) return E_POINTER;
     *out = nullptr;
-    auto* object = new CommandQueue(context, queue, queue_family, desc);
+    auto* object = new CommandQueue(context, queue, queue_family, desc, device_info);
     if (!object->ok()) {
         object->Release();
         return E_FAIL;
@@ -645,6 +671,19 @@ HRESULT create_command_queue(recity::VulkanContext& context, VkQueue queue, std:
     object->attach_device(device);
     return hand_out(object, riid, out);
 }
+
+const VulkanDeviceInfo* desktop_queue_binding(ID3D12CommandQueue* queue, recity::VulkanContext*& context) {
+    auto* object = CommandQueue::from(queue);
+    return object ? object->desktop_binding(context) : nullptr;
+}
+
+DesktopQueueResult submit_desktop_frame(ID3D12CommandQueue* queue, const VkSubmitInfo& transfer, VkFence fence,
+                                       PFN_vkQueuePresentKHR present, const VkPresentInfoKHR& presentation) {
+    auto* object = CommandQueue::from(queue);
+    return object ? object->submit_desktop_frame(transfer, fence, present, presentation) : DesktopQueueResult{};
+}
+
+bool is_runtime_command_queue(IUnknown* object) { return CommandQueue::from(object) != nullptr; }
 
 HRESULT create_command_allocator(D3D12_COMMAND_LIST_TYPE type, REFIID riid, void** out, IUnknown* device) {
     if (!out) return E_POINTER;
