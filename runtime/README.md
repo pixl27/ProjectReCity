@@ -90,6 +90,9 @@ No mode writes to an out parameter: a function that fills one in on success leav
 `log` an `HRESULT` function therefore returns `S_OK` with its outputs unset, which is why `fail` exists; with `fail`
 the caller sees an error and can take its own failure path. Any other value is reported and treated as `log`.
 
+Passing `--fail-unimplemented` to `gta6rt` (`--init` or `--run`) selects `fail` mode explicitly on the command line
+(overriding `RECITY_UNIMPLEMENTED` for that run) without changing the process environment.
+
 Whether an import returns an `HRESULT` is decided by DLL and name alone (`classify_import` in
 `shims/registry.cpp`, where each entry names its source). The list is short on purpose and every entry was checked
 against the public Microsoft documentation: `D3D12Create*`/`D3D12Serialize*` and the D3D12 debug/experimental

@@ -80,7 +80,8 @@ std::vector<Lookup> g_lookups;
 //  xaudio2_9.dll             XAudio2Create: HRESULT (learn.microsoft.com/windows/win32/api/xaudio2/
 //  xaudio2_9redist.dll       nf-xaudio2-xaudio2create). xaudio2_9.dll is the console name (docs/d3d12_vulkan.md §7).
 //  dstorage.dll              DStorageGetFactory: HRESULT (learn.microsoft.com/windows/win32/api/dstorage/
-//  dstorage_xs.dll           nf-dstorage-dstoragegetfactory). dstorage_xs.dll is the console name.
+//  dstorage_xs.dll           nf-dstorage-dstoragegetfactory). dstorage_xs.dll and xcrdapi.dll are console names
+//  xcrdapi.dll               (xcrdapi.dll!DStorageGetFactory also has a minimal E_NOTIMPL shim registered below).
 const char* const kNotHResult[] = {
     "XAsyncCancel", "XAsyncComplete",
     "XTaskQueueCloseHandle", "XTaskQueueDispatch", "XTaskQueueGetCurrentProcessTaskQueue",
@@ -111,7 +112,7 @@ ReturnClass classify(const std::string& dll, const std::string& name) {
         if (name == "XAudio2Create") return ReturnClass::HResult;
     } else if (dll == "gameinput.dll") {
         if (name == "GameInputCreate") return ReturnClass::HResult;
-    } else if (dll == "dstorage.dll" || dll == "dstorage_xs.dll") {
+    } else if (dll == "dstorage.dll" || dll == "dstorage_xs.dll" || dll == "xcrdapi.dll") {
         if (name == "DStorageGetFactory") return ReturnClass::HResult;
     } else if (dll == "acphal.dll") {
         if (name == "AcpHalAllocateShapeContexts" || name == "AcpHalCreate" ||
@@ -537,5 +538,20 @@ void report_called_unimplemented() {
     std::lock_guard lock(g_called_mutex);
     for (auto& s : g_called) std::fprintf(stderr, "  called: %s\n", s.c_str());
 }
+
+namespace {
+
+// Minimal DirectStorage factory stub for XCRDAPI.dll: clears the out-pointer and reports E_NOTIMPL so callers take
+// their own fallback/failure path instead of dereferencing a null or uninitialized interface pointer.
+HRESULT WINAPI xcrdapi_DStorageGetFactory(const void* /*riid*/, void** ppv) {
+    if (ppv) *ppv = nullptr;
+    return E_NOTIMPL;
+}
+
+}  // namespace
+
+SHIM_TABLE(xcrdapi,
+           {"xcrdapi.dll", "DStorageGetFactory", reinterpret_cast<void*>(&xcrdapi_DStorageGetFactory)},
+);
 
 }  // namespace rt::shims
