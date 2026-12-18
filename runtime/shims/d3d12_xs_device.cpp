@@ -131,6 +131,7 @@ const char* slot_name(unsigned slot) {
         case 14: return "CreateDescriptorHeap";
         case 16: return "CreateRootSignature";
         case 25: return "GetResourceAllocationInfo";
+        case 26: return "GetCustomHeapProperties";
         case 27: return "CreateCommittedResource (PC slot 27)";
         case 31: return "CreateSharedHandle (proxies unwrapped)";
         case 32: return "OpenSharedHandle (a fence comes back wrapped)";
@@ -142,8 +143,10 @@ const char* slot_name(unsigned slot) {
         case 46: return "SetResidencyPriority (proxies unwrapped)";
         case 48: return "Xbox CreateCommandQueueX -> queue proxy";
         case 50: return "EnqueueMakeResident (proxies unwrapped)";
+        case 56: return "GetResourceAllocationInfo1";
         case 62: return "Xbox CreateComputePipelineState";
         case 67: return "Xbox DeserializeComputePipelineStateX";
+        case 68: return "GetResourceAllocationInfo2";
         case 73: return "Xbox CreateCommandListX -> PC CreateCommandList";
         case 75: return "CreateCommandQueue1 -> queue proxy";
         case 76: return "Xbox resource creation";
@@ -264,6 +267,124 @@ void note_heap_slot(unsigned slot) {
 
 std::uint64_t hr_to_u64(HRESULT hr) {
     return static_cast<std::uint64_t>(static_cast<std::uint32_t>(hr));
+}
+
+// ---- Generic struct-returned-by-value thunk (dual MSVC / Xbox ABI) ----------------------------------------------
+//
+// Methods that return a struct by value (> 8 bytes) receive a hidden return-buffer pointer alongside `this`:
+//   - Standard MSVC x64 C++:  RCX = proxy (`this`), RDX = ret_buf, R8.. = explicit arguments
+//   - Xbox ABI:               RCX = ret_buf,        RDX = proxy,   R8.. = explicit arguments
+// Both conventions expect `ret_buf` back in RAX. `dispatch_struct_return` detects at run time which of RCX or RDX
+// points to the proxy, normalizes to the PC MSVC convention (RCX = real, RDX = ret_buf, R8.. = explicit arguments),
+// and forwards to `real_vtable[Slot]`. Each thunk declares only the method's exact explicit arguments so stack slots
+// past the caller's frame are never read or written.
+//
+// Which register is `this` (classify_struct_return_this):
+//   - the first word of exactly one of RCX/RDX is the proxy kind's vtable: that one. In a well-formed call both are
+//     readable (the proxy, and the caller's writable buffer of at least 16 bytes);
+//   - both match: the buffer holds a stale copy of the vtable pointer (an uninitialized stack buffer that once held a
+//     proxy, or a caller that copied one). Each is then probed as a whole live proxy: its `real` pointer must be
+//     non-null and `real`'s own first word must be the PC vtable the proxy recorded. The one that passes is `this`;
+//     if both or neither pass, RCX (the MSVC order) is kept and the case is logged once;
+//   - neither matches: the call did not come through a proxy of this kind (a wrong vtable slot, a corrupted object, a
+//     caller that passed neither). Nothing is read through either pointer and nothing is written: the call returns 0
+//     (a null "buffer" in RAX), logged once per kind and slot with both register values.
+// Every read of a word that may not be the proxy goes through an SEH guard, so a garbage pointer in the register that
+// is not `this` is classified, not dereferenced into a crash.
+enum class StructReturnThis { rcx, rdx, neither };
+
+std::atomic<std::uint64_t> g_struct_return_unresolved{0};
+std::atomic<std::uint64_t> g_struct_return_ambiguous{0};
+
+// The first pointer-sized word at `p`, or false when `p` is null or the read faults.
+bool guarded_first_word(const void* p, const void** word) {
+    if (!p) return false;
+    __try {
+        *word = *static_cast<const void* const*>(p);
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                  : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+// True when `p` holds a whole live proxy whose vtable is `vtable`: `real` (at real_offset) non-null and its own first
+// word equal to the recorded `real_vtable` (at real_vtable_offset). Only the ambiguous case gets here.
+bool guarded_live_proxy(const void* p, const void* vtable, std::size_t real_offset, std::size_t real_vtable_offset) {
+    __try {
+        const auto* base = static_cast<const std::uint8_t*>(p);
+        if (*reinterpret_cast<const void* const*>(base) != vtable) return false;
+        const void* real = *reinterpret_cast<const void* const*>(base + real_offset);
+        const void* real_vtable = *reinterpret_cast<const void* const*>(base + real_vtable_offset);
+        return real && real_vtable && *static_cast<const void* const*>(real) == real_vtable;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                  : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+StructReturnThis classify_struct_return_this(const void* rcx, const void* rdx, const void* vtable,
+                                             std::size_t real_offset, std::size_t real_vtable_offset, bool* ambiguous) {
+    *ambiguous = false;
+    const void* word = nullptr;
+    const bool rcx_matches = guarded_first_word(rcx, &word) && word == vtable;
+    const bool rdx_matches = guarded_first_word(rdx, &word) && word == vtable;
+    if (rcx_matches != rdx_matches) return rcx_matches ? StructReturnThis::rcx : StructReturnThis::rdx;
+    if (!rcx_matches) return StructReturnThis::neither;
+    const bool rcx_live = guarded_live_proxy(rcx, vtable, real_offset, real_vtable_offset);
+    const bool rdx_live = guarded_live_proxy(rdx, vtable, real_offset, real_vtable_offset);
+    if (rcx_live != rdx_live) return rcx_live ? StructReturnThis::rcx : StructReturnThis::rdx;
+    *ambiguous = true;  // both or neither look live: keep the MSVC order
+    return StructReturnThis::rcx;
+}
+
+// Logs once per flag; dispatch_struct_return keeps one flag per case in each (kind, slot) instantiation.
+void log_struct_return_once(std::atomic<bool>& logged, const char* kind, unsigned slot, const char* what,
+                            const void* rcx, const void* rdx) {
+    if (logged.load(std::memory_order_relaxed) || logged.exchange(true, std::memory_order_relaxed)) return;
+    std::fprintf(stderr, "[rt] d3d12_xs: %s slot %u struct return: %s (RCX %p, RDX %p)\n", kind, slot, what, rcx,
+                 rdx);
+}
+
+template <typename Traits, unsigned Slot, typename... Args>
+std::uint64_t dispatch_struct_return(void* raw_rcx, std::uint64_t raw_rdx, Args... args) {
+    using Proxy = typename Traits::Proxy;
+    static_assert(offsetof(Proxy, vtable) == 0, "the proxy's vtable is its first word");
+    static std::atomic<bool> unresolved_logged{false};
+    static std::atomic<bool> ambiguous_logged{false};
+    void* const rdx = reinterpret_cast<void*>(raw_rdx);
+    bool ambiguous = false;
+    const StructReturnThis which = classify_struct_return_this(
+        raw_rcx, rdx, Traits::vtable(), offsetof(Proxy, real), offsetof(Proxy, real_vtable), &ambiguous);
+    if (which == StructReturnThis::neither) {
+        count_hit(g_struct_return_unresolved);
+        log_struct_return_once(unresolved_logged, Traits::kKind, Slot,
+                               "neither RCX nor RDX is the proxy; nothing is forwarded or written, RAX = 0", raw_rcx,
+                               rdx);
+        return 0;
+    }
+    if (ambiguous) {
+        count_hit(g_struct_return_ambiguous);
+        log_struct_return_once(ambiguous_logged, Traits::kKind, Slot,
+                               "RCX and RDX both start with the proxy vtable; RCX (MSVC order) is taken as this",
+                               raw_rcx, rdx);
+    }
+    Proxy* const proxy = static_cast<Proxy*>(which == StructReturnThis::rcx ? raw_rcx : rdx);
+    void* const ret_buf = which == StructReturnThis::rcx ? rdx : raw_rcx;
+    Traits::note(Slot);
+    if (!Traits::within_vtable(proxy, Slot)) {
+        Traits::refuse_beyond(proxy, Slot, ret_buf);
+        return reinterpret_cast<std::uint64_t>(ret_buf);
+    }
+    Traits::trace(Slot);
+    using ForwardFn = std::uint64_t(WINAPI*)(void*, void*, Args...);
+    auto fn = reinterpret_cast<ForwardFn>(proxy->real_vtable[Slot]);
+    return fn(proxy->real, ret_buf, args...);
+}
+
+template <typename Traits, unsigned Slot, typename... Args>
+std::uint64_t WINAPI struct_return_thunk(void* raw_rcx, std::uint64_t raw_rdx, Args... args) {
+    return dispatch_struct_return<Traits, Slot>(raw_rcx, raw_rdx, args...);
 }
 
 unsigned long proxy_add_ref(DeviceProxy* self) {
@@ -583,10 +704,24 @@ void fill_heap_vtable(void** vtable, std::index_sequence<I...>) {
     ((vtable[I] = reinterpret_cast<void*>(&heap_slot<static_cast<unsigned>(I)>) ), ...);
 }
 
+void** get_heap_vtable();
+
+struct HeapStructReturnTraits {
+    using Proxy = HeapProxy;
+    static constexpr const char* kKind = "heap";
+    static const void* vtable() { return get_heap_vtable(); }
+    static void note(unsigned slot) { note_heap_slot(slot); }
+    static bool within_vtable(const Proxy*, unsigned slot) { return slot < kHeapSlots; }
+    static void refuse_beyond(const Proxy*, unsigned, void*) {}
+    static void trace(unsigned) {}
+};
+
 void** get_heap_vtable() {
     static void** vtable = [] {
         static void* storage[kHeapSlots];
         fill_heap_vtable(storage, std::make_index_sequence<kHeapSlots>{});
+        // Slot 8: ID3D12DescriptorHeap::GetDesc() -> D3D12_DESCRIPTOR_HEAP_DESC (0 explicit args).
+        storage[8] = reinterpret_cast<void*>(&struct_return_thunk<HeapStructReturnTraits, 8>);
         return storage;
     }();
     return vtable;
@@ -661,21 +796,30 @@ HRESULT create_heap_proxy(ID3D12DescriptorHeap* real, DeviceProxy* device, REFII
 // CreateCommandList and Reset and only the Vulkan layer's lists resolve a proxy there (CommandAllocator::from);
 // a PC runtime allocator is handed out unchanged until a command-list proxy unwraps it at Reset.
 
-enum class ChildKind { queue, fence, allocator };
+enum class ChildKind { queue, fence, allocator, resource, heap_mem };
 
 constexpr unsigned kQueueSlots = 128;        // the table: 19 public slots plus a refused tail
 constexpr unsigned kFenceSlots = 64;         // the table: 12 public slots plus a refused tail
+constexpr unsigned kResourceSlots = 64;      // the table: 17 public slots plus a refused tail
+constexpr unsigned kHeapMemSlots = 64;       // the table: 10 public slots plus a refused tail
 constexpr unsigned kQueuePublicSlots = 19;   // ID3D12CommandQueue
 constexpr unsigned kFencePublicSlots = 11;   // ID3D12Fence
 constexpr unsigned kFence1PublicSlots = 12;  // ID3D12Fence1
+constexpr unsigned kResourcePublicSlots = 15;   // ID3D12Resource
+constexpr unsigned kResource1PublicSlots = 16;  // ID3D12Resource1
+constexpr unsigned kResource2PublicSlots = 17;  // ID3D12Resource2
+constexpr unsigned kHeapMemPublicSlots = 9;     // ID3D12Heap
+constexpr unsigned kHeapMem1PublicSlots = 10;   // ID3D12Heap1
 constexpr unsigned kAllocatorSlots = 64;     // the table: 9 public slots plus a refused tail
 constexpr unsigned kAllocatorPublicSlots = 9;  // ID3D12CommandAllocator: the base chain and Reset (slot 8)
 constexpr SIZE_T kTableRegion = 64 * 1024;   // one allocation granule: the table page plus 15 never-committed pages
 static_assert(kQueueSlots > kQueuePublicSlots && kFenceSlots > kFence1PublicSlots &&
-                  kAllocatorSlots > kAllocatorPublicSlots,
+                  kAllocatorSlots > kAllocatorPublicSlots && kResourceSlots > kResource2PublicSlots &&
+                  kHeapMemSlots > kHeapMem1PublicSlots,
               "the tables need a tail");
 static_assert(kQueueSlots * sizeof(void*) <= 4096 && kFenceSlots * sizeof(void*) <= 4096 &&
-                  kAllocatorSlots * sizeof(void*) <= 4096,
+                  kAllocatorSlots * sizeof(void*) <= 4096 && kResourceSlots * sizeof(void*) <= 4096 &&
+                  kHeapMemSlots * sizeof(void*) <= 4096,
               "a table must fit in the first page of its reservation");
 
 constexpr unsigned kQueueSignal = 14, kQueueWait = 15;  // (ID3D12Fence*, UINT64)
@@ -691,9 +835,11 @@ struct ChildProxy {
 
 template <ChildKind K>
 struct ChildStats {
-    static constexpr unsigned kSlots = K == ChildKind::queue   ? kQueueSlots
-                                       : K == ChildKind::fence ? kFenceSlots
-                                                               : kAllocatorSlots;
+    static constexpr unsigned kSlots = K == ChildKind::queue      ? kQueueSlots
+                                       : K == ChildKind::fence    ? kFenceSlots
+                                       : K == ChildKind::resource ? kResourceSlots
+                                       : K == ChildKind::heap_mem ? kHeapMemSlots
+                                                                  : kAllocatorSlots;
     static inline std::atomic<std::uint64_t> hits[kSlots];
     static inline std::atomic<bool> first[kSlots];
     static inline std::atomic<bool> beyond_warned[kSlots];
@@ -704,7 +850,11 @@ struct ChildStats {
 
 template <ChildKind K>
 constexpr const char* child_kind_name() {
-    return K == ChildKind::queue ? "queue" : K == ChildKind::fence ? "fence" : "allocator";
+    return K == ChildKind::queue      ? "queue"
+           : K == ChildKind::fence    ? "fence"
+           : K == ChildKind::resource ? "resource"
+           : K == ChildKind::heap_mem ? "memory_heap"
+                                      : "allocator";
 }
 
 template <ChildKind K>
@@ -716,11 +866,19 @@ const char* child_public_name(unsigned slot) {
                                             "GetTimestampFrequency", "GetClockCalibration", "GetDesc"};
     static constexpr const char* fence[] = {"GetCompletedValue", "SetEventOnCompletion", "Signal",
                                             "GetCreationFlags"};
+    static constexpr const char* resource[] = {"Map", "Unmap", "GetDesc", "GetGPUVirtualAddress",
+                                               "WriteToSubresource", "ReadFromSubresource", "GetHeapProperties",
+                                               "GetProtectedResourceSession", "GetDesc1"};
+    static constexpr const char* heap_mem[] = {"GetDesc", "GetProtectedResourceSession"};
     if (slot < 8) return object[slot];
     if constexpr (K == ChildKind::queue) {
         if (slot < kQueuePublicSlots) return queue[slot - 8];
     } else if constexpr (K == ChildKind::fence) {
         if (slot < kFence1PublicSlots) return fence[slot - 8];
+    } else if constexpr (K == ChildKind::resource) {
+        if (slot < kResource2PublicSlots) return resource[slot - 8];
+    } else if constexpr (K == ChildKind::heap_mem) {
+        if (slot < kHeapMem1PublicSlots) return heap_mem[slot - 8];
     } else {
         if (slot == 8) return "Reset";
     }
@@ -734,9 +892,11 @@ template <ChildKind K>
 const char* child_trace_name(unsigned slot) {
     static const auto names = [] {
         static char storage[ChildStats<K>::kSlots][64];
-        const char* iface = K == ChildKind::queue   ? "XboxID3D12CommandQueue"
-                            : K == ChildKind::fence ? "XboxID3D12Fence"
-                                                    : "XboxID3D12CommandAllocator";
+        const char* iface = K == ChildKind::queue      ? "XboxID3D12CommandQueue"
+                            : K == ChildKind::fence    ? "XboxID3D12Fence"
+                            : K == ChildKind::resource ? "XboxID3D12Resource"
+                            : K == ChildKind::heap_mem ? "XboxID3D12Heap"
+                                                       : "XboxID3D12CommandAllocator";
         for (unsigned s = 0; s < ChildStats<K>::kSlots; ++s) {
             const char* method = child_public_name<K>(s);
             if (method)
@@ -811,6 +971,11 @@ bool is_child_iid(const IID& iid) {
         return IsEqualIID(iid, __uuidof(ID3D12CommandQueue));
     } else if constexpr (K == ChildKind::fence) {
         return IsEqualIID(iid, __uuidof(ID3D12Fence)) || IsEqualIID(iid, __uuidof(ID3D12Fence1));
+    } else if constexpr (K == ChildKind::resource) {
+        return IsEqualIID(iid, __uuidof(ID3D12Resource)) || IsEqualIID(iid, __uuidof(ID3D12Resource1)) ||
+               IsEqualIID(iid, __uuidof(ID3D12Resource2));
+    } else if constexpr (K == ChildKind::heap_mem) {
+        return IsEqualIID(iid, __uuidof(ID3D12Heap)) || IsEqualIID(iid, __uuidof(ID3D12Heap1));
     } else {
         return IsEqualIID(iid, __uuidof(ID3D12CommandAllocator));
     }
@@ -919,7 +1084,9 @@ IUnknown* proxy_real_object(const void* object) {
     if (vtable == reinterpret_cast<void*>(get_heap_vtable())) return static_cast<const HeapProxy*>(object)->real;
     if (vtable == reinterpret_cast<void*>(get_child_vtable<ChildKind::queue>()) ||
         vtable == reinterpret_cast<void*>(get_child_vtable<ChildKind::fence>()) ||
-        vtable == reinterpret_cast<void*>(get_child_vtable<ChildKind::allocator>()))
+        vtable == reinterpret_cast<void*>(get_child_vtable<ChildKind::allocator>()) ||
+        vtable == reinterpret_cast<void*>(get_child_vtable<ChildKind::resource>()) ||
+        vtable == reinterpret_cast<void*>(get_child_vtable<ChildKind::heap_mem>()))
         return static_cast<const ChildProxy*>(object)->real;
     if (vtable == reinterpret_cast<void*>(get_list_vtable()))
         return static_cast<const ListProxy*>(object)->real;
@@ -959,6 +1126,46 @@ private:
     std::uint64_t inline_[16];
     std::unique_ptr<std::uint64_t[]> heap_;
     std::uint64_t* data_ = nullptr;
+};
+
+// A copy of a D3D12_RESOURCE_BARRIER array with every resource proxy unwrapped. Up to 16 barriers stay inline on the
+// stack; larger arrays fall back to new (std::nothrow).
+class UnwrappedBarriers {
+public:
+    bool fill(std::uint64_t barriers, std::uint64_t count) {
+        const auto n = static_cast<std::uint32_t>(count);
+        if (!barriers || !n) return true;
+        D3D12_RESOURCE_BARRIER* copy = inline_;
+        if (n > std::size(inline_)) {
+            heap_.reset(new (std::nothrow) D3D12_RESOURCE_BARRIER[n]);
+            if (!heap_) return false;
+            copy = heap_.get();
+        }
+        const auto* in = reinterpret_cast<const D3D12_RESOURCE_BARRIER*>(barriers);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            copy[i] = in[i];
+            if (copy[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+                copy[i].Transition.pResource = reinterpret_cast<ID3D12Resource*>(
+                    unwrap_object(reinterpret_cast<std::uint64_t>(copy[i].Transition.pResource)));
+            } else if (copy[i].Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+                copy[i].Aliasing.pResourceBefore = reinterpret_cast<ID3D12Resource*>(
+                    unwrap_object(reinterpret_cast<std::uint64_t>(copy[i].Aliasing.pResourceBefore)));
+                copy[i].Aliasing.pResourceAfter = reinterpret_cast<ID3D12Resource*>(
+                    unwrap_object(reinterpret_cast<std::uint64_t>(copy[i].Aliasing.pResourceAfter)));
+            } else if (copy[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+                copy[i].UAV.pResource = reinterpret_cast<ID3D12Resource*>(
+                    unwrap_object(reinterpret_cast<std::uint64_t>(copy[i].UAV.pResource)));
+            }
+        }
+        data_ = copy;
+        return true;
+    }
+    std::uint64_t data() const { return reinterpret_cast<std::uint64_t>(data_); }
+
+private:
+    D3D12_RESOURCE_BARRIER inline_[16];
+    std::unique_ptr<D3D12_RESOURCE_BARRIER[]> heap_;
+    D3D12_RESOURCE_BARRIER* data_ = nullptr;
 };
 
 struct ListStats {
@@ -1087,9 +1294,41 @@ std::uint64_t WINAPI list_slot(ListProxy* self, std::uint64_t a1, std::uint64_t 
                                                      std::uint64_t, std::uint64_t);
             auto** const real_vtable = *reinterpret_cast<void***>(self->real);
             UnwrappedArray heaps;
+            UnwrappedBarriers barriers;
+            D3D12_TEXTURE_COPY_LOCATION dst_loc{}, src_loc{};
             if constexpr (Slot == 10) {
                 a1 = unwrap_object(a1);
                 self->pin_cursor_at_limit();
+            } else if constexpr (pc == 15 || pc == 19) {
+                // CopyBufferRegion(dst, dst_off, src, src_off, bytes) / ResolveSubresource(dst, sub, src, sub, fmt)
+                a1 = unwrap_object(a1);
+                a3 = unwrap_object(a3);
+            } else if constexpr (pc == 16) {
+                // CopyTextureRegion(pDst, dstX, dstY, dstZ, pSrc, pSrcBox) (also console slot 85 CopyTextureRegionX)
+                if (a1) {
+                    dst_loc = *reinterpret_cast<const D3D12_TEXTURE_COPY_LOCATION*>(a1);
+                    dst_loc.pResource = reinterpret_cast<ID3D12Resource*>(
+                        unwrap_object(reinterpret_cast<std::uint64_t>(dst_loc.pResource)));
+                    a1 = reinterpret_cast<std::uint64_t>(&dst_loc);
+                }
+                if (a5) {
+                    src_loc = *reinterpret_cast<const D3D12_TEXTURE_COPY_LOCATION*>(a5);
+                    src_loc.pResource = reinterpret_cast<ID3D12Resource*>(
+                        unwrap_object(reinterpret_cast<std::uint64_t>(src_loc.pResource)));
+                    a5 = reinterpret_cast<std::uint64_t>(&src_loc);
+                }
+            } else if constexpr (pc == 17) {
+                // CopyResource(pDstResource, pSrcResource)
+                a1 = unwrap_object(a1);
+                a2 = unwrap_object(a2);
+            } else if constexpr (pc == 18) {
+                // CopyTiles(pTiledResource, ..., pBuffer, ...)
+                a1 = unwrap_object(a1);
+                a4 = unwrap_object(a4);
+            } else if constexpr (pc == 26) {
+                // ResourceBarrier(NumBarriers, pBarriers)
+                if (!barriers.fill(a2, a1)) return 0;
+                if (barriers.data()) a2 = barriers.data();
             } else if constexpr (Slot == kConsoleExecuteBundle) {
                 a1 = unwrap_object(a1);
             } else if constexpr (Slot == kConsoleSetDescriptorHeaps) {
@@ -1183,6 +1422,8 @@ LONG CALLBACK table_overrun_handler(EXCEPTION_POINTERS* info) {
         report_table_overrun<ChildKind::queue>(address);
         report_table_overrun<ChildKind::fence>(address);
         report_table_overrun<ChildKind::allocator>(address);
+        report_table_overrun<ChildKind::resource>(address);
+        report_table_overrun<ChildKind::heap_mem>(address);
     }
     return EXCEPTION_CONTINUE_SEARCH;  // diagnostics only: the fault goes on to the title's handlers or the crash
 }
@@ -1221,7 +1462,17 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
             return hr_to_u64(E_NOTIMPL);
         }
         d3d12_trace::record(child_trace_name<K>(Slot));  // "called": the real object's result is not inspected
-        if constexpr (K == ChildKind::queue && (Slot == kQueueSignal || Slot == kQueueWait)) a1 = unwrap_object(a1);
+        if constexpr (K == ChildKind::queue && Slot == 8) {
+            // UpdateTileMappings(pResource, ..., pHeap, ...)
+            a1 = unwrap_object(a1);
+            a5 = unwrap_object(a5);
+        } else if constexpr (K == ChildKind::queue && Slot == 9) {
+            // CopyTileMappings(pDstResource, ..., pSrcResource, ...)
+            a1 = unwrap_object(a1);
+            a3 = unwrap_object(a3);
+        } else if constexpr (K == ChildKind::queue && (Slot == kQueueSignal || Slot == kQueueWait)) {
+            a1 = unwrap_object(a1);
+        }
         UnwrappedArray unwrapped_lists;
         if constexpr (K == ChildKind::queue && Slot == 10) {
             if (!unwrapped_lists.fill(a2, a1)) return hr_to_u64(E_OUTOFMEMORY);
@@ -1239,9 +1490,56 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
     }
 }
 
+template <ChildKind K>
+struct ChildStructReturnTraits {
+    using Proxy = ChildProxy;
+    static constexpr const char* kKind = child_kind_name<K>();
+    static const void* vtable() { return get_child_vtable<K>(); }
+    static void note(unsigned slot) { note_child_slot<K>(slot); }
+    static bool within_vtable(const Proxy* proxy, unsigned slot) { return slot < proxy->slot_count; }
+    static void refuse_beyond(const Proxy* proxy, unsigned slot, void* ret_buf) {
+        using S = ChildStats<K>;
+        bool expected = false;
+        if (slot < S::kSlots &&
+            S::beyond_warned[slot].compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
+            const char* method = child_public_name<K>(slot);
+            std::fprintf(stderr,
+                         "[rt] d3d12_xs: %s slot %u (%s, struct return) is beyond the PC %s vtable (%u slots); "
+                         "zeroing return buffer\n",
+                         child_kind_name<K>(), slot, method ? method : "past the public chain",
+                         child_kind_name<K>(), proxy->slot_count);
+        }
+        d3d12_trace::record(child_trace_name<K>(slot), "unsupported");
+        if (!ret_buf) return;
+        std::size_t bytes = 0;
+        if constexpr (K == ChildKind::queue) {
+            if (slot == 18) bytes = sizeof(D3D12_COMMAND_QUEUE_DESC);
+        } else if constexpr (K == ChildKind::resource) {
+            if (slot == 10) bytes = sizeof(D3D12_RESOURCE_DESC);
+            else if (slot == 16) bytes = sizeof(D3D12_RESOURCE_DESC1);
+        } else if constexpr (K == ChildKind::heap_mem) {
+            if (slot == 8) bytes = sizeof(D3D12_HEAP_DESC);
+        }
+        if (bytes) std::memset(ret_buf, 0, bytes);
+    }
+    static void trace(unsigned slot) { d3d12_trace::record(child_trace_name<K>(slot)); }
+};
+
 template <ChildKind K, std::size_t... I>
 void fill_child_vtable(void** vtable, std::index_sequence<I...>) {
     ((vtable[I] = reinterpret_cast<void*>(&child_slot<K, static_cast<unsigned>(I)>)), ...);
+    if constexpr (K == ChildKind::queue) {
+        // Slot 18: ID3D12CommandQueue::GetDesc() -> D3D12_COMMAND_QUEUE_DESC (0 explicit args).
+        vtable[18] = reinterpret_cast<void*>(&struct_return_thunk<ChildStructReturnTraits<ChildKind::queue>, 18>);
+    } else if constexpr (K == ChildKind::resource) {
+        // Slot 10: ID3D12Resource::GetDesc() -> D3D12_RESOURCE_DESC (0 explicit args).
+        // Slot 16: ID3D12Resource2::GetDesc1() -> D3D12_RESOURCE_DESC1 (0 explicit args).
+        vtable[10] = reinterpret_cast<void*>(&struct_return_thunk<ChildStructReturnTraits<ChildKind::resource>, 10>);
+        vtable[16] = reinterpret_cast<void*>(&struct_return_thunk<ChildStructReturnTraits<ChildKind::resource>, 16>);
+    } else if constexpr (K == ChildKind::heap_mem) {
+        // Slot 8: ID3D12Heap::GetDesc() -> D3D12_HEAP_DESC (0 explicit args).
+        vtable[8] = reinterpret_cast<void*>(&struct_return_thunk<ChildStructReturnTraits<ChildKind::heap_mem>, 8>);
+    }
 }
 
 // True when the fault logger is installed (once per process; a failure is logged once).
@@ -1308,6 +1606,12 @@ HRESULT wrap_child(IUnknown* created, DeviceProxy* device, const IID* riid, void
         proxy->slot_count = kQueuePublicSlots;
     } else if constexpr (K == ChildKind::fence) {
         proxy->slot_count = supports_iid(created, __uuidof(ID3D12Fence1)) ? kFence1PublicSlots : kFencePublicSlots;
+    } else if constexpr (K == ChildKind::resource) {
+        proxy->slot_count = supports_iid(created, __uuidof(ID3D12Resource2))   ? kResource2PublicSlots
+                            : supports_iid(created, __uuidof(ID3D12Resource1)) ? kResource1PublicSlots
+                                                                               : kResourcePublicSlots;
+    } else if constexpr (K == ChildKind::heap_mem) {
+        proxy->slot_count = supports_iid(created, __uuidof(ID3D12Heap1)) ? kHeapMem1PublicSlots : kHeapMemPublicSlots;
     } else {
         proxy->slot_count = kAllocatorPublicSlots;
     }
@@ -1579,6 +1883,53 @@ static bool readable_range(const void* ptr, std::size_t bytes) {
     return true;
 }
 
+static bool writable_range(const void* ptr, std::size_t bytes) {
+    if (!ptr || !bytes) return false;
+    const auto* p = static_cast<const std::uint8_t*>(ptr);
+    std::size_t remaining = bytes;
+    while (remaining) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return false;
+        const DWORD protect = mbi.Protect & 0xffu;
+        if (protect != PAGE_READWRITE && protect != PAGE_WRITECOPY &&
+            protect != PAGE_EXECUTE_READWRITE && protect != PAGE_EXECUTE_WRITECOPY)
+            return false;
+        const auto base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+        const auto addr = reinterpret_cast<std::uintptr_t>(p);
+        const std::size_t avail = static_cast<std::size_t>(base + mbi.RegionSize - addr);
+        if (avail >= remaining) return true;
+        remaining -= avail;
+        p += avail;
+    }
+    return true;
+}
+
+// Device slot 43: ID3D12Device::GetAdapterLuid() -> LUID (8 bytes).
+// Queries the underlying device with the same RAX / hidden-pointer dual probe as heap slots 9/10 (passing a
+// sentinel-filled buffer in RDX so both PC hidden-pointer and RAX-returning backends work). On the caller side, a
+// standard MSVC caller passes a writable LUID* in RDX and receives that pointer back in RAX, while an Xbox caller
+// passes `this` in RCX only and receives the 8-byte LUID directly in RAX.
+std::uint64_t proxy_get_adapter_luid(DeviceProxy* self, LUID* out) {
+    static_assert(sizeof(LUID) == sizeof(std::uint64_t), "LUID must be 8 bytes for RAX return");
+    note_slot(43);
+    constexpr std::uint64_t kUnset = ~static_cast<std::uint64_t>(0);
+    LUID luid{};
+    std::memcpy(&luid, &kUnset, sizeof(luid));
+    using RealFn = std::uint64_t(WINAPI*)(ID3D12Device*, LUID*);
+    const std::uint64_t returned = reinterpret_cast<RealFn>(self->real_vtable[43])(self->real, &luid);
+    std::uint64_t written = 0;
+    std::memcpy(&written, &luid, sizeof(written));
+    const std::uint64_t bits = written != kUnset ? written : returned;
+
+    if (out && reinterpret_cast<const void*>(out) != reinterpret_cast<const void*>(self) &&
+        (reinterpret_cast<std::uintptr_t>(out) & (alignof(LUID) - 1)) == 0 &&
+        writable_range(out, sizeof(LUID))) {
+        std::memcpy(out, &bits, sizeof(LUID));
+        return reinterpret_cast<std::uint64_t>(out);
+    }
+    return bits;
+}
+
 // Registered by the Vulkan device (set_console_descriptor_heap_handler); this file is also built without it.
 std::atomic<ConsoleDescriptorHeapHandler> g_console_descriptor_heap{nullptr};
 
@@ -1752,8 +2103,88 @@ HRESULT proxy_create_resource(DeviceProxy* self, const D3D12_HEAP_PROPERTIES* he
                      "[rt] d3d12_xs: slot 76 resource: dimension=%d xbox layout=0x%x -> PC layout=0x%x\n",
                      static_cast<int>(pc_desc.Dimension), xbox_layout, static_cast<unsigned>(pc_desc.Layout));
     }
-    return self->real->CreateCommittedResource(heap_properties, heap_flags, &pc_desc, initial_state, clear_value,
-                                               *riid, out);
+    void* created = nullptr;
+    const HRESULT hr = self->real->CreateCommittedResource(heap_properties, heap_flags, &pc_desc, initial_state,
+                                                           clear_value, __uuidof(ID3D12Resource), &created);
+    if (FAILED(hr) || !created) return FAILED(hr) ? hr : E_FAIL;
+    return wrap_child<ChildKind::resource>(static_cast<IUnknown*>(created), self, riid, out);
+}
+
+// Device slot 27: CreateCommittedResource(heap_properties, heap_flags, desc, initial_state, clear_value, riid, out).
+HRESULT proxy_create_committed_resource(DeviceProxy* self, const D3D12_HEAP_PROPERTIES* heap_properties,
+                                        D3D12_HEAP_FLAGS heap_flags, const D3D12_RESOURCE_DESC* desc,
+                                        D3D12_RESOURCE_STATES initial_state, const D3D12_CLEAR_VALUE* clear_value,
+                                        const IID* riid, void** out) {
+    note_slot(27);
+    if (out) *out = nullptr;
+    if (!riid) return E_POINTER;
+    if (!out)
+        return self->real->CreateCommittedResource(heap_properties, heap_flags, desc, initial_state, clear_value, *riid,
+                                                   nullptr);
+    void* created = nullptr;
+    const HRESULT hr = self->real->CreateCommittedResource(heap_properties, heap_flags, desc, initial_state,
+                                                           clear_value, __uuidof(ID3D12Resource), &created);
+    if (FAILED(hr) || !created) return FAILED(hr) ? hr : E_FAIL;
+    return wrap_child<ChildKind::resource>(static_cast<IUnknown*>(created), self, riid, out);
+}
+
+// Device slot 28: CreateHeap(desc, riid, out).
+HRESULT proxy_create_memory_heap(DeviceProxy* self, const D3D12_HEAP_DESC* desc, const IID* riid, void** out) {
+    note_slot(28);
+    if (out) *out = nullptr;
+    if (!riid) return E_POINTER;
+    if (!out) return self->real->CreateHeap(desc, *riid, nullptr);
+    void* created = nullptr;
+    const HRESULT hr = self->real->CreateHeap(desc, __uuidof(ID3D12Heap), &created);
+    if (FAILED(hr) || !created) return FAILED(hr) ? hr : E_FAIL;
+    return wrap_child<ChildKind::heap_mem>(static_cast<IUnknown*>(created), self, riid, out);
+}
+
+// Device slot 29: CreatePlacedResource(heap, heap_offset, desc, initial_state, clear_value, riid, out).
+HRESULT proxy_create_placed_resource(DeviceProxy* self, std::uint64_t heap_word, std::uint64_t heap_offset,
+                                     const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES initial_state,
+                                     const D3D12_CLEAR_VALUE* clear_value, const IID* riid, void** out) {
+    note_slot(29);
+    if (out) *out = nullptr;
+    if (!riid) return E_POINTER;
+    auto* heap = reinterpret_cast<ID3D12Heap*>(unwrap_object(heap_word));
+    if (!out)
+        return self->real->CreatePlacedResource(heap, heap_offset, desc, initial_state, clear_value, *riid, nullptr);
+    void* created = nullptr;
+    const HRESULT hr = self->real->CreatePlacedResource(heap, heap_offset, desc, initial_state, clear_value,
+                                                        __uuidof(ID3D12Resource), &created);
+    if (FAILED(hr) || !created) return FAILED(hr) ? hr : E_FAIL;
+    return wrap_child<ChildKind::resource>(static_cast<IUnknown*>(created), self, riid, out);
+}
+
+// Device slot 30: CreateReservedResource(desc, initial_state, clear_value, riid, out).
+HRESULT proxy_create_reserved_resource(DeviceProxy* self, const D3D12_RESOURCE_DESC* desc,
+                                       D3D12_RESOURCE_STATES initial_state, const D3D12_CLEAR_VALUE* clear_value,
+                                       const IID* riid, void** out) {
+    note_slot(30);
+    if (out) *out = nullptr;
+    if (!riid) return E_POINTER;
+    if (!out) return self->real->CreateReservedResource(desc, initial_state, clear_value, *riid, nullptr);
+    void* created = nullptr;
+    const HRESULT hr = self->real->CreateReservedResource(desc, initial_state, clear_value, __uuidof(ID3D12Resource),
+                                                          &created);
+    if (FAILED(hr) || !created) return FAILED(hr) ? hr : E_FAIL;
+    return wrap_child<ChildKind::resource>(static_cast<IUnknown*>(created), self, riid, out);
+}
+
+// Device slot 49: ID3D12Device3::OpenExistingHeapFromAddress(address, riid, out).
+HRESULT proxy_open_existing_heap_from_address(DeviceProxy* self, const void* address, const IID* riid, void** out) {
+    note_slot(49);
+    if (out) *out = nullptr;
+    if (self->slot_count <= 49) return refuse_beyond_device(49, self->slot_count);
+    if (!riid) return E_POINTER;
+    using Fn = HRESULT(WINAPI*)(ID3D12Device*, const void*, const IID*, void**);
+    const auto open = reinterpret_cast<Fn>(self->real_vtable[49]);
+    if (!out) return open(self->real, address, riid, nullptr);
+    void* created = nullptr;
+    const HRESULT hr = open(self->real, address, &__uuidof(ID3D12Heap), &created);
+    if (FAILED(hr) || !created) return FAILED(hr) ? hr : E_FAIL;
+    return wrap_child<ChildKind::heap_mem>(static_cast<IUnknown*>(created), self, riid, out);
 }
 
 // Device slot 133 is the console's CreatePlacedResourceX: (va, desc, state, clear, riid, out), measured on the retail
@@ -1837,9 +2268,51 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
                             reinterpret_cast<ID3D12PipelineState*>(a4),
                             reinterpret_cast<const IID*>(a5),
                             reinterpret_cast<void**>(a6)));
+    } else if constexpr (Slot == 18 || Slot == 20 || Slot == 21) {
+        note_slot(Slot);
+        if (Slot >= self->slot_count) return hr_to_u64(refuse_beyond_device(Slot, self->slot_count));
+        a1 = unwrap_object(a1);
+        using ViewFn = std::uint64_t(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t);
+        return reinterpret_cast<ViewFn>(self->real_vtable[Slot])(self->real, a1, a2, a3);
+    } else if constexpr (Slot == 19) {
+        note_slot(19);
+        if (Slot >= self->slot_count) return hr_to_u64(refuse_beyond_device(19, self->slot_count));
+        a1 = unwrap_object(a1);
+        a2 = unwrap_object(a2);
+        using UavFn = std::uint64_t(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
+        return reinterpret_cast<UavFn>(self->real_vtable[19])(self->real, a1, a2, a3, a4);
+    } else if constexpr (Slot == 27) {
+        return hr_to_u64(proxy_create_committed_resource(
+            self, reinterpret_cast<const D3D12_HEAP_PROPERTIES*>(a1),
+            static_cast<D3D12_HEAP_FLAGS>(static_cast<std::uint32_t>(a2)),
+            reinterpret_cast<const D3D12_RESOURCE_DESC*>(a3),
+            static_cast<D3D12_RESOURCE_STATES>(static_cast<std::uint32_t>(a4)),
+            reinterpret_cast<const D3D12_CLEAR_VALUE*>(a5), reinterpret_cast<const IID*>(a6),
+            reinterpret_cast<void**>(a7)));
+    } else if constexpr (Slot == 28) {
+        return hr_to_u64(proxy_create_memory_heap(self, reinterpret_cast<const D3D12_HEAP_DESC*>(a1),
+                                                  reinterpret_cast<const IID*>(a2), reinterpret_cast<void**>(a3)));
+    } else if constexpr (Slot == 29) {
+        return hr_to_u64(proxy_create_placed_resource(
+            self, a1, a2, reinterpret_cast<const D3D12_RESOURCE_DESC*>(a3),
+            static_cast<D3D12_RESOURCE_STATES>(static_cast<std::uint32_t>(a4)),
+            reinterpret_cast<const D3D12_CLEAR_VALUE*>(a5), reinterpret_cast<const IID*>(a6),
+            reinterpret_cast<void**>(a7)));
+    } else if constexpr (Slot == 30) {
+        return hr_to_u64(proxy_create_reserved_resource(
+            self, reinterpret_cast<const D3D12_RESOURCE_DESC*>(a1),
+            static_cast<D3D12_RESOURCE_STATES>(static_cast<std::uint32_t>(a2)),
+            reinterpret_cast<const D3D12_CLEAR_VALUE*>(a3), reinterpret_cast<const IID*>(a4),
+            reinterpret_cast<void**>(a5)));
+    } else if constexpr (Slot == 49) {
+        return hr_to_u64(proxy_open_existing_heap_from_address(self, reinterpret_cast<const void*>(a1),
+                                                               reinterpret_cast<const IID*>(a2),
+                                                               reinterpret_cast<void**>(a3)));
     } else if constexpr (Slot == 36) {
         return hr_to_u64(proxy_create_fence(self, a1, a2, reinterpret_cast<const IID*>(a3),
                                             reinterpret_cast<void**>(a4)));
+    } else if constexpr (Slot == 43) {
+        return proxy_get_adapter_luid(self, reinterpret_cast<LUID*>(a1));
     } else if constexpr (Slot == 32) {
         return hr_to_u64(proxy_open_shared_handle(self, a1, reinterpret_cast<const IID*>(a2),
                                                   reinterpret_cast<void**>(a3)));
@@ -1920,10 +2393,74 @@ void fill_vtable(void** vtable, std::index_sequence<I...>) {
     ((vtable[I] = reinterpret_cast<void*>(&proxy_slot<static_cast<unsigned>(I)>) ), ...);
 }
 
+void** get_vtable();
+
+// PC slot 80 is ID3D12Device12::GetResourceAllocationInfo3, a struct-return method; by default the public HLE's
+// WaitFrameEventX shadows it (xbox_device_slot_routes).
+constexpr unsigned kGetResourceAllocationInfo3 = 80;
+
+// True when one of the Xbox routes (defaults or RECITY_XS_*_SLOT) claims `slot`: the route wins over a struct-return
+// thunk, as it wins over the PC method in proxy_slot.
+bool device_slot_routed(unsigned slot) {
+    const XboxDeviceSlotRoutes& r = xbox_device_slot_routes();
+    return slot == r.frame_interval || slot == r.schedule_event || slot == r.wait_event || slot == r.queue_x ||
+           slot == r.list_x;
+}
+
+struct DeviceStructReturnTraits {
+    using Proxy = DeviceProxy;
+    static constexpr const char* kKind = "device";
+    static const void* vtable() { return get_vtable(); }
+    static void note(unsigned slot) { note_slot(slot); }
+    static bool within_vtable(const Proxy* proxy, unsigned slot) { return slot < proxy->slot_count; }
+    // A slot past the PC device's vtable (56/68/80 on a runtime that predates Device4/Device8/Device12): logged once,
+    // and the caller's buffer gets the D3D12 failure answer instead of whatever it held. For the allocation-info
+    // slots that is SizeInBytes = UINT64_MAX (the documented error value); 26 (base ID3D12Device) is never beyond.
+    // slot_name() gives the default route's name for 78-80, so the struct-return line names the PC method itself.
+    static void refuse_beyond(const Proxy* proxy, unsigned slot, void* ret_buf) {
+        const bool allocation_info = slot == 25 || slot == 56 || slot == 68 || slot == kGetResourceAllocationInfo3;
+        bool expected = false;
+        if (slot < kMaxSlots &&
+            g_beyond_warned[slot].compare_exchange_strong(expected, true, std::memory_order_relaxed))
+            std::fprintf(stderr,
+                         "[rt] d3d12_xs: device slot %u (%s, struct return) is beyond the PC device vtable (%u slots); "
+                         "%s\n",
+                         slot, slot == kGetResourceAllocationInfo3 ? "GetResourceAllocationInfo3" : slot_name(slot),
+                         proxy->slot_count,
+                         allocation_info ? "answering SizeInBytes = UINT64_MAX" : "the buffer is left unchanged");
+        if (ret_buf && allocation_info) {
+            const D3D12_RESOURCE_ALLOCATION_INFO failed{~0ull, 0};
+            std::memcpy(ret_buf, &failed, sizeof(failed));
+        }
+    }
+    static void trace(unsigned) {}
+};
+
 void** get_vtable() {
     static void** vtable = [] {
         static void* storage[kMaxSlots];
         fill_vtable(storage, std::make_index_sequence<kMaxSlots>{});
+        // Dual-ABI struct-return slots (detect RCX vs RDX as `this` at run time):
+        //   25: GetResourceAllocationInfo(visibleMask, numResourceDescs, pResourceDescs)              — 3 explicit args
+        //   26: GetCustomHeapProperties(nodeMask, heapType)                                           — 2 explicit args
+        //   56: GetResourceAllocationInfo1(visibleMask, numResourceDescs, pResourceDescs, pInfo1)     — 4 explicit args
+        //   68: GetResourceAllocationInfo2(visibleMask, numResourceDescs, pResourceDescs1, pInfo1)    — 4 explicit args
+        //   80: GetResourceAllocationInfo3(visibleMask, numResourceDescs, pResourceDescs1, pNumCastableFormats,
+        //       ppCastableFormats, pInfo1)                                                            — 6 explicit args
+        // A slot an Xbox route claims keeps proxy_slot's route. Slot 80 is WaitFrameEventX by default and gets the
+        // thunk only when RECITY_XS_WAIT_EVENT_SLOT moves it (and no other route takes 80); the routes and this table
+        // are both read once per process, so they cannot disagree.
+        using U = std::uint64_t;
+        auto install = [](unsigned slot, void* thunk) {
+            if (!device_slot_routed(slot)) storage[slot] = thunk;
+        };
+        install(25, reinterpret_cast<void*>(&struct_return_thunk<DeviceStructReturnTraits, 25, U, U, U>));
+        install(26, reinterpret_cast<void*>(&struct_return_thunk<DeviceStructReturnTraits, 26, U, U>));
+        install(56, reinterpret_cast<void*>(&struct_return_thunk<DeviceStructReturnTraits, 56, U, U, U, U>));
+        install(68, reinterpret_cast<void*>(&struct_return_thunk<DeviceStructReturnTraits, 68, U, U, U, U>));
+        install(kGetResourceAllocationInfo3,
+                reinterpret_cast<void*>(
+                    &struct_return_thunk<DeviceStructReturnTraits, kGetResourceAllocationInfo3, U, U, U, U, U, U>));
         return storage;
     }();
     return vtable;
@@ -2060,9 +2597,11 @@ ID3D12Device* device_proxy_real_device(const void* device) {
 }
 
 bool device_slot_overridden(unsigned slot) {
-    if (slot <= 2 || slot == 8 || slot == 9 || slot == 14 || slot == 31 || slot == 32 || slot == 34 || slot == 35 ||
-        slot == 36 || slot == 45 || slot == 46 || slot == 50 || slot == 62 || slot == 67 ||
-        slot == 75 || slot == 76 || slot == 133)
+    if (slot <= 2 || slot == 8 || slot == 9 || slot == 14 || (slot >= 18 && slot <= 21) || slot == 25 || slot == 26 ||
+        (slot >= 27 && slot <= 32) || slot == 34 || slot == 35 || slot == 36 || slot == 43 || slot == 45 ||
+        slot == 46 || slot == 49 || slot == 50 || slot == 56 || slot == 62 || slot == 67 || slot == 68 || slot == 75 ||
+        slot == 76 || slot == 133 ||
+        slot == kGetResourceAllocationInfo3)  // WaitFrameEventX by default, the struct-return thunk when moved
         return true;
     const XboxDeviceSlotRoutes& routes = xbox_device_slot_routes();
     return slot == routes.frame_interval || slot == routes.schedule_event || slot == routes.wait_event ||
@@ -2072,6 +2611,8 @@ bool device_slot_overridden(unsigned slot) {
 bool is_queue_proxy(const void* queue) { return is_child_proxy<ChildKind::queue>(queue); }
 bool is_fence_proxy(const void* fence) { return is_child_proxy<ChildKind::fence>(fence); }
 bool is_allocator_proxy(const void* allocator) { return is_child_proxy<ChildKind::allocator>(allocator); }
+bool is_resource_proxy(const void* resource) { return is_child_proxy<ChildKind::resource>(resource); }
+bool is_memory_heap_proxy(const void* heap) { return is_child_proxy<ChildKind::heap_mem>(heap); }
 
 ID3D12CommandAllocator* allocator_proxy_real_allocator(const void* allocator) {
     if (!is_allocator_proxy(allocator)) return nullptr;
@@ -2088,12 +2629,30 @@ ID3D12Fence* fence_proxy_real_fence(const void* fence) {
     return reinterpret_cast<ID3D12Fence*>(static_cast<const ChildProxy*>(fence)->real);
 }
 
+ID3D12Resource* resource_proxy_real_resource(const void* resource) {
+    if (!is_resource_proxy(resource)) return nullptr;
+    return reinterpret_cast<ID3D12Resource*>(static_cast<const ChildProxy*>(resource)->real);
+}
+
+ID3D12Heap* memory_heap_proxy_real_heap(const void* heap) {
+    if (!is_memory_heap_proxy(heap)) return nullptr;
+    return reinterpret_cast<ID3D12Heap*>(static_cast<const ChildProxy*>(heap)->real);
+}
+
 unsigned queue_proxy_slot_count(const void* queue) {
     return is_queue_proxy(queue) ? static_cast<const ChildProxy*>(queue)->slot_count : 0;
 }
 
 unsigned fence_proxy_slot_count(const void* fence) {
     return is_fence_proxy(fence) ? static_cast<const ChildProxy*>(fence)->slot_count : 0;
+}
+
+unsigned resource_proxy_slot_count(const void* resource) {
+    return is_resource_proxy(resource) ? static_cast<const ChildProxy*>(resource)->slot_count : 0;
+}
+
+unsigned memory_heap_proxy_slot_count(const void* heap) {
+    return is_memory_heap_proxy(heap) ? static_cast<const ChildProxy*>(heap)->slot_count : 0;
 }
 
 unsigned queue_proxy_table_size() { return kQueueSlots; }
@@ -2121,6 +2680,18 @@ bool queue_slot_first_call_seen(unsigned slot) {
 
 std::uint64_t fence_slot_hits(unsigned slot) {
     using S = ChildStats<ChildKind::fence>;
+    start_hit_counts();
+    return slot < S::kSlots ? S::hits[slot].load(std::memory_order_relaxed) : 0;
+}
+
+std::uint64_t resource_slot_hits(unsigned slot) {
+    using S = ChildStats<ChildKind::resource>;
+    start_hit_counts();
+    return slot < S::kSlots ? S::hits[slot].load(std::memory_order_relaxed) : 0;
+}
+
+std::uint64_t memory_heap_slot_hits(unsigned slot) {
+    using S = ChildStats<ChildKind::heap_mem>;
     start_hit_counts();
     return slot < S::kSlots ? S::hits[slot].load(std::memory_order_relaxed) : 0;
 }
@@ -2163,7 +2734,7 @@ std::uint64_t allocator_table_overruns() {
 }
 
 bool heap_slot_overridden(unsigned slot) {
-    return slot <= 2 || slot == 7 || slot == 9 || slot == 10;
+    return slot <= 2 || slot == 7 || slot == 8 || slot == 9 || slot == 10;
 }
 
 std::uint64_t device_slot_hits(unsigned slot) {
@@ -2227,6 +2798,20 @@ void reset_device_proxy_stats() {
     reset_child_stats<ChildKind::queue>();
     reset_child_stats<ChildKind::fence>();
     reset_child_stats<ChildKind::allocator>();
+    reset_child_stats<ChildKind::resource>();
+    reset_child_stats<ChildKind::heap_mem>();
+    g_struct_return_unresolved.store(0, std::memory_order_relaxed);
+    g_struct_return_ambiguous.store(0, std::memory_order_relaxed);
+}
+
+std::uint64_t struct_return_unresolved_calls() {
+    start_hit_counts();
+    return g_struct_return_unresolved.load(std::memory_order_relaxed);
+}
+
+std::uint64_t struct_return_ambiguous_calls() {
+    start_hit_counts();
+    return g_struct_return_ambiguous.load(std::memory_order_relaxed);
 }
 
 }  // namespace rt::d3d12_xs

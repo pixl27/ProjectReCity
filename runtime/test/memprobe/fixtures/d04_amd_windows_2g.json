@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "case": "D-04",
+  "platform": {
+    "vendor_id": 4098,
+    "device_id": 1,
+    "driver_version": 1,
+    "windows": true,
+    "wine": false,
+    "overcommit": -1
+  },
+  "limits": {
+    "external_memory_host": true,
+    "min_imported_host_pointer_alignment": 4096,
+    "sparse_binding": true,
+    "sparse_residency_buffer": true,
+    "sparse_residency_aliased": true,
+    "residency_non_resident_strict": true,
+    "max_buffer_size": 2147483648,
+    "sparse_address_space_size": 1099511627776,
+    "max_memory_allocation_size": 2147483648,
+    "max_memory_allocation_count": 4096
+  },
+  "measures": {
+    "low4g_bytes": 2147483648,
+    "s_cpu": 68719476736,
+    "s_gpu": 2147483648,
+    "import_uncommitted": "ok",
+    "trunc32": false,
+    "bind_p95_64_ms": 0.3,
+    "poison": false,
+    "img4g": false,
+    "max_live_allocations": 4096,
+    "max_import_total": 17179869184
+  },
+  "cases": {
+    "P-01": ["PASS", "PASS", "PASS"],
+    "P-02": ["PASS", "PASS", "PASS"],
+    "P-03": ["PASS", "PASS", "PASS"],
+    "P-04": ["PASS", "PASS", "PASS"],
+    "P-04b": ["PASS", "PASS", "PASS"],
+    "P-05": ["PASS", "PASS", "PASS"],
+    "P-06": ["PASS", "PASS", "PASS"],
+    "P-07": ["PASS", "PASS", "PASS"],
+    "P-08": ["PASS", "PASS", "PASS"],
+    "P-09": ["PASS", "PASS", "PASS"],
+    "P-10": ["PASS", "PASS", "PASS"],
+    "P-11": ["PASS", "PASS", "PASS"],
+    "P-12": ["PASS", "PASS", "PASS"],
+    "P-13": ["PASS", "PASS", "PASS"],
+    "P-14": ["PASS", "PASS", "PASS"]
+  },
+  "required_window": 4294967296,
+  "expected": {
+    "path": "plan_a",
+    "segmented": true,
+    "segment_bytes": 2147483648,
+    "segment_stride": 1073741824,
+    "s_eff": 2147483648,
+    "flags": []
+  }
+}

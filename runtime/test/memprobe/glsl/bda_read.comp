@@ -1,0 +1,40 @@
+#version 460
+// vk_memory_probe : relit le motif de test à une adresse BDA et compte les mots faux.
+// Résultat à l'adresse `result` : { uint mismatches; uint first_bad; }. L'hôte met first_bad à 0xFFFFFFFF ;
+// atomicMin y garde le plus petit indice de mot faux, compté depuis `address` (zones de moins de 32 Gio).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256) in;
+
+// Un mot par référence : l'indice d'un tableau GLSL est limité à 32 bits, l'adresse non.
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Word { uint64_t v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Result { uint mismatches; uint first_bad; };
+
+layout(push_constant, std430) uniform Push {
+    uint64_t address;
+    uint64_t result;
+    uint64_t seed;
+    uint64_t first_word;
+    uint words;
+} pc;
+
+// Doit rester identique à pattern() de src/pattern.h et de bda_write.comp.
+uint64_t pattern(uint64_t seed, uint64_t offset) {
+    uint64_t x = seed ^ offset;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    return x == 0ul ? 0x9E3779B97F4A7C15ul : x;
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.words) return;
+    const uint64_t word = pc.first_word + uint64_t(i);
+    if (Word(pc.address + word * 8ul).v != pattern(pc.seed, word * 8ul)) {
+        Result r = Result(pc.result);
+        atomicAdd(r.mismatches, 1u);
+        atomicMin(r.first_bad, uint(word));
+    }
+}
