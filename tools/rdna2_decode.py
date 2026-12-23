@@ -980,9 +980,10 @@ def _decode_one(code: bytes, pc: int, wave32: bool, mcpu: str) -> tuple[dict | N
             elif fn == "SRC2":
                 args.append(_src(src2, w, lit, neg=bool(neg & 4), absm=bool(abs_bits & 4)))
         if op_sel:
-            # op_sel prints [s0,s1,...,dst] (nsrc + 1 bits, or nsrc for VOPC).
-            nbits = nsrc if opc < 0x100 else (nsrc + 1)
-            bits = [(op_sel >> i) & 1 for i in range(nsrc)]
+            # op_sel prints [s0,s1,...,dst] (nsrc + 1 bits, or nsrc for VOPC). The permlane pair only has the
+            # two bits [FI, BOUND_CTRL] (SHADER-74; llvm-mc 23 rejects a longer list).
+            nbits = 2 if name in ("v_permlane16_b32", "v_permlanex16_b32") else (nsrc if opc < 0x100 else nsrc + 1)
+            bits = [(op_sel >> i) & 1 for i in range(min(nsrc, nbits))]
             if nbits > nsrc:
                 bits.append((op_sel >> 3) & 1)
             mods.append(f"op_sel:[{','.join(str(b) for b in bits)}]")
@@ -1326,7 +1327,8 @@ def _decode_one(code: bytes, pc: int, wave32: bool, mcpu: str) -> tuple[dict | N
             tname = f"param{tgt - 32}"
         else:
             tname = f"tgt{tgt}"
-        args = [{"k": "target", "t": tname}]
+        # `null` is a special register in the listing parser (shader_ir.operand); the other targets are targets.
+        args = [{"k": "special" if tname == "null" else "target", "t": tname}]
         if compr:
             # Compressed export: en bit 0/1 enables vsrc0 (printed twice), bit 2/3 enables vsrc1 (printed twice).
             for pair in (0, 1):
