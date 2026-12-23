@@ -1585,7 +1585,14 @@ class Gen:
         return r
 
     def set_exec(self, mask_u):
-        self.emit(f"OpStore %active {self.tmp_bool_nz(mask_u)}")
+        """EXEC = this lane's bit of `mask_u`: a computed value is a plain number, so lane L of a 32-thread wave
+        takes bit L (SHADER-1264); a lane mask holds 0 or ~0 in this lane, whose bit L is the same 0 or 1."""
+        lane = self.tmp()
+        self.emit(f"{lane} = OpBitwiseAnd %uint {self.wave_lane()} {self.cu(31)}")
+        shr, bit = self.tmp(), self.tmp()
+        self.emit(f"{shr} = OpShiftRightLogical %uint {mask_u} {lane}")
+        self.emit(f"{bit} = OpBitwiseAnd %uint {shr} {self.cu(1)}")
+        self.emit(f"OpStore %active {self.tmp_bool_nz(bit)}")
         self.uses_active = True
 
     def vcc_half_keeps_mask(self):
@@ -5894,7 +5901,14 @@ class Gen:
             self.emit(f"{bit} = OpBitwiseAnd %uint {shr} {self.cu(1)}")
             self.emit(f"{on} = OpINotEqual %bool {bit} {self.cu(0)}")
         else:
-            self.emit(f"{on} = OpINotEqual %bool {val} {self.cu(0)}")
+            # A computed value written to exec_lo / exec_hi is a plain number: each lane of the half takes its own
+            # bit (SHADER-1264). A lane mask holds 0 or ~0 in this lane, whose bit is the same 0 or 1.
+            r31 = self.tmp()
+            self.emit(f"{r31} = OpBitwiseAnd %uint {rel} {self.cu(31)}")
+            shr = self.tmp()
+            self.emit(f"{shr} = OpShiftRightLogical %uint {val} {r31}")
+            self.emit(f"{bit} = OpBitwiseAnd %uint {shr} {self.cu(1)}")
+            self.emit(f"{on} = OpINotEqual %bool {bit} {self.cu(0)}")
         self.emit(f"{cur} = OpLoad %bool %active")
         self.emit(f"{new} = OpSelect %bool {inh} {on} {cur}")
         self.emit(f"OpStore %active {new}")
