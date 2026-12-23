@@ -15147,8 +15147,14 @@ def mesh_compute_epilogue(gen):
          "%msc = OpLoad %uint %ms_counts",
          f"%msv0 = OpBitwiseAnd %uint %msc {c(0xFFF)}", f"%msp1 = OpShiftRightLogical %uint %msc {c(12)}",
          f"%msp0 = OpBitwiseAnd %uint %msp1 {c(0xFFF)}",
-         f"%msv = OpExtInst %uint %glsl UMin %msv0 {c(gen.ms['maxv'])}",
-         f"%msp = OpExtInst %uint %glsl UMin %msp0 {c(gen.ms['maxp'])}",
+         f"%msv1 = OpExtInst %uint %glsl UMin %msv0 {c(gen.ms['maxv'])}",
+         f"%msp2 = OpExtInst %uint %glsl UMin %msp0 {c(gen.ms['maxp'])}",
+         # Either count zero means neither is drawn (Mesa lower_ms_set_vertex_and_primitive_count), so a mesh with
+         # no vertices never emits a primitive whose indices would name a vertex that does not exist.
+         "%msz = OpExtInst %uint %glsl UMin %msv1 %msp2",
+         "%miszero = OpIEqual %bool %msz %c0",
+         "%msv = OpSelect %uint %miszero %c0 %msv1",
+         "%msp = OpSelect %uint %miszero %c0 %msp2",
          "%mli = OpLoad %uint %local_index",
          # Slot base = output address (push-constant dwords 36..37, or --pc-tail-ubo dwords 4..5) + linear
          # workgroup index * slot bytes.
@@ -15230,9 +15236,15 @@ def mesh_compute_epilogue(gen):
           "OpSelectionMerge %msc_pend None", "OpBranchConditional %mwp %msc_pdo %msc_pend", "%msc_pdo = OpLabel",
           f"%mps = OpIMul %uint %mli {c(16)}", f"%mpb = OpIAdd %uint %mps {c(lay['primitives'])}",
           "%mpr = OpLoad %uint %ms_prim",
-          f"%mi0 = OpBitwiseAnd %uint %mpr {c(0x1FF)}",
-          f"%mr1 = OpShiftRightLogical %uint %mpr {c(10)}", f"%mi1 = OpBitwiseAnd %uint %mr1 {c(0x1FF)}",
-          f"%mr2 = OpShiftRightLogical %uint %mpr {c(20)}", f"%mi2 = OpBitwiseAnd %uint %mr2 {c(0x1FF)}",
+          # Each 9-bit index clamps to vertex_count - 1 (Mesa ms_prim_exp_arg_ch1: nir_umin(index, num_vtx - 1),
+          # the unsigned subtraction wrapping to 0xFFFFFFFF when the count is 0, where msp is 0 too).
+          f"%mmax = OpISub %uint %msv {c(1)}",
+          f"%mi0r = OpBitwiseAnd %uint %mpr {c(0x1FF)}",
+          f"%mr1 = OpShiftRightLogical %uint %mpr {c(10)}", f"%mi1r = OpBitwiseAnd %uint %mr1 {c(0x1FF)}",
+          f"%mr2 = OpShiftRightLogical %uint %mpr {c(20)}", f"%mi2r = OpBitwiseAnd %uint %mr2 {c(0x1FF)}",
+          f"%mi0 = OpExtInst %uint %glsl UMin %mi0r %mmax",
+          f"%mi1 = OpExtInst %uint %glsl UMin %mi1r %mmax",
+          f"%mi2 = OpExtInst %uint %glsl UMin %mi2r %mmax",
           f"%mnb = OpShiftRightLogical %uint %mpr {c(31)}"]
     for i, w in enumerate(("%mi0", "%mi1", "%mi2", "%mnb")):
         store(at("%mpb", 4 * i), w)
@@ -16180,8 +16192,14 @@ def assemble(gen):
              "%msc = OpLoad %uint %ms_counts",
              f"%msv0 = OpBitwiseAnd %uint %msc {c(0xFFF)}", f"%msp1 = OpShiftRightLogical %uint %msc {c(12)}",
              f"%msp0 = OpBitwiseAnd %uint %msp1 {c(0xFFF)}",
-             f"%msv = OpExtInst %uint %glsl UMin %msv0 {c(gen.ms['maxv'])}",
-             f"%msp = OpExtInst %uint %glsl UMin %msp0 {c(gen.ms['maxp'])}",
+             f"%msv1 = OpExtInst %uint %glsl UMin %msv0 {c(gen.ms['maxv'])}",
+             f"%msp2 = OpExtInst %uint %glsl UMin %msp0 {c(gen.ms['maxp'])}",
+             # Either count zero means neither is drawn (Mesa lower_ms_set_vertex_and_primitive_count), so a mesh
+             # with no vertices never emits a primitive whose indices would name a vertex that does not exist.
+             "%msz = OpExtInst %uint %glsl UMin %msv1 %msp2",
+             "%miszero = OpIEqual %bool %msz %c0",
+             "%msv = OpSelect %uint %miszero %c0 %msv1",
+             "%msp = OpSelect %uint %miszero %c0 %msp2",
              "OpSetMeshOutputsEXT %msv %msp",
              "%mli = OpLoad %uint %local_index",
              "%mhv = OpLoad %bool %ms_has_vtx", "%mvi = OpULessThan %bool %mli %msv",
@@ -16227,9 +16245,15 @@ def assemble(gen):
               "OpSelectionMerge %ms_pend None", "OpBranchConditional %mwp %ms_pdo %ms_pend",
               "%ms_pdo = OpLabel",
               "%mpr = OpLoad %uint %ms_prim",
-              f"%mi0 = OpBitwiseAnd %uint %mpr {c(0x1FF)}",
-              f"%mr1 = OpShiftRightLogical %uint %mpr {c(10)}", f"%mi1 = OpBitwiseAnd %uint %mr1 {c(0x1FF)}",
-              f"%mr2 = OpShiftRightLogical %uint %mpr {c(20)}", f"%mi2 = OpBitwiseAnd %uint %mr2 {c(0x1FF)}",
+              # Each 9-bit index clamps to vertex_count - 1 (Mesa ms_prim_exp_arg_ch1: nir_umin(index, num_vtx - 1),
+              # the unsigned subtraction wrapping to 0xFFFFFFFF when the count is 0, where msp is 0 too).
+              f"%mmax = OpISub %uint %msv {c(1)}",
+              f"%mi0r = OpBitwiseAnd %uint %mpr {c(0x1FF)}",
+              f"%mr1 = OpShiftRightLogical %uint %mpr {c(10)}", f"%mi1r = OpBitwiseAnd %uint %mr1 {c(0x1FF)}",
+              f"%mr2 = OpShiftRightLogical %uint %mpr {c(20)}", f"%mi2r = OpBitwiseAnd %uint %mr2 {c(0x1FF)}",
+              f"%mi0 = OpExtInst %uint %glsl UMin %mi0r %mmax",
+              f"%mi1 = OpExtInst %uint %glsl UMin %mi1r %mmax",
+              f"%mi2 = OpExtInst %uint %glsl UMin %mi2r %mmax",
               "%mix = OpCompositeConstruct %v3uint %mi0 %mi1 %mi2",
               "%mixp = OpAccessChain %_ptr_Out_v3u_ms %ms_prim_idx %mli", "OpStore %mixp %mix",
               f"%mnb = OpShiftRightLogical %uint %mpr {c(31)}", "%mnull = OpINotEqual %bool %mnb %c0",
