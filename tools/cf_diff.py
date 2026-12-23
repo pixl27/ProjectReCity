@@ -64,6 +64,8 @@ STUB_DXBC = b"DXBC" + bytes(24) + struct.pack("<I", 0) + bytes(4)
 DATA = (1, 2, 3, 8, 9)            # VGPRs the bodies compute on (v0 = lane id is kept intact)
 SREGS = (10, 11, 12, 13)          # uniform SGPRs the bodies compute on
 CCS = ("eq", "ne", "lt", "le", "gt", "ge")
+# SOPC has no ne: a scalar compare spells "not equal" lg (s_cmp_lg_u32).
+SCCS = ("eq", "lg", "lt", "le", "gt", "ge")
 VOP3 = ("v_mul_lo_u32", "v_mbcnt_lo_u32_b32", "v_mbcnt_hi_u32_b32")
 
 
@@ -148,7 +150,7 @@ class Gen:
                     [self.probe()] + self.block(depth))
         if kind == "sif":
             other = [self.probe()] + self.block(depth) if r.random() < 0.5 else None
-            return ("sif", (r.choice(CCS), r.choice(SREGS), r.randrange(0, 65)), r.random() < 0.5,
+            return ("sif", (r.choice(SCCS), r.choice(SREGS), r.randrange(0, 65)), r.random() < 0.5,
                     [self.probe()] + self.block(depth), other)
         if kind == "sloop":
             return ("sloop", r.randrange(1, 4), [self.probe()] + self.block(depth))
