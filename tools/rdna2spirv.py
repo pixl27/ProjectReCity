@@ -7399,13 +7399,16 @@ class Gen:
                 raise Unsupported("gs sendmsg " + t)
             return
         if op == "s_sendmsg" and a and "MSG_GS_ALLOC_REQ" in a[0].get("t", "") and self.stage == "ms":
-            # SHADER-766: only invocation 0 stores the workgroup counts to avoid SharedMemoryDataRace-RaceOnStore.
-            # The counts are uniform (from SGPR m0), and all invocations synchronize at the post-alloc barrier.
+            # SHADER-766: one invocation stores the workgroup counts to avoid SharedMemoryDataRace-RaceOnStore:
+            # the first lane of the wave that sends the request. The sender need not be wave 0 (ms_wave_info_s3
+            # has wave 0 skip the s_sendmsg with s_cbranch_scc1 and wave 1 send it), so local_index == 0 missed it
+            # and %ms_counts stayed unset (OpSetMeshOutputsEXT 0 0, nothing drawn). The counts are uniform (SGPR m0)
+            # and all invocations synchronize at the post-alloc barrier.
             m = self.tmp()
             self.emit(f"{m} = OpLoad %uint %m0")
-            li = self.local_index()
+            lane = self.wave_lane()
             is_lead = self.tmp()
-            self.emit(f"{is_lead} = OpIEqual %bool {li} {self.cu(0)}")
+            self.emit(f"{is_lead} = OpIEqual %bool {lane} {self.cu(0)}")
             do_lbl, end_lbl = self.tmp() + "_alloc_do", self.tmp() + "_alloc_end"
             self.emit(f"OpSelectionMerge {end_lbl} None")
             self.emit(f"OpBranchConditional {is_lead} {do_lbl} {end_lbl}")
