@@ -173,20 +173,20 @@ issue or pull request.
 
 ## Credits and license
 
-Free software under the **GNU General Public License v3.0 or later**; see [LICENSE](LICENSE). Third-party code keeps
-its own license.
+Project ReCity and ReCity are maintained by [pixl27](https://github.com/pixl27). Free software under the
+**GNU General Public License v3.0 or later**; see [LICENSE](LICENSE). Third-party code keeps its own license.
 
-- **ReCity** builds on [LarpCity](https://github.com/larpcity/larp) and everything it credits: CNF's original
-  `larp`, [VIctory](https://github.com/Marvisak/VIctory), [Darner](https://github.com/tyr0nsur/Darner) and their
-  contributors. It also carries code adapted from two other GPL-3.0-or-later forks: vodka (`skuza-oss/vodka`) and
-  [larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better), itself built on larp-frontier.
-- **Leonida** by ItsNotRexed and its 650+ contributors (GPL-3.0-or-later). The recompilation toolchain is derived
-  from it and has been modified since 2026-11-22; [CHANGELOG.md](CHANGELOG.md) lists the changes. Leonida's history
-  up to `2d53a80` (2026-11-23) is merged here with every commit's original author, date and message (Leonida's
-  `2d53a80` is `8678255` here: a Microsoft SDK cache committed by mistake was removed from the history). The merge
-  was taken from [GTA6-PC-Port-Archive](https://github.com/Guernica4u/GTA6-PC-Port-Archive) by Guernica4u.
-- [xcl](https://github.com/ivall/xcl) by ivall and 60 contributors ships in [`ports/xcl`](ports/README.md) as a
-  **separate program** under **GPL-2.0-only**; the project's own files contain none of its code.
+Built on:
+
+- **ReCity**: a fork of [LarpCity](https://github.com/larpcity/larp), with code adapted from vodka
+  (`skuza-oss/vodka`) and [larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better)
+  (GPL-3.0-or-later).
+- **The recompilation toolchain**: derived from Leonida (GPL-3.0-or-later), modified since 2026-11-22;
+  [CHANGELOG.md](CHANGELOG.md) lists the changes. Leonida's history up to `2d53a80` is merged here (it is `8678255`
+  here: a Microsoft SDK cache committed by mistake was removed from the history), taken from
+  [GTA6-PC-Port-Archive](https://github.com/Guernica4u/GTA6-PC-Port-Archive).
+- [xcl](https://github.com/ivall/xcl) ships in [`ports/xcl`](ports/README.md) as a **separate program** under
+  **GPL-2.0-only**; the project's own files contain none of its code.
 - [rpf9-explorer](https://github.com/breadbbbb/rpf9-explorer) (asset decoders), [Mesa](https://gitlab.freedesktop.org/mesa/mesa)
   (MIT, GFX10 descriptor layout and reference rules), [libHttpClient](https://github.com/microsoft/libHttpClient)
   (MIT, XTaskQueue/XAsync), [LLVM](https://llvm.org/) and [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools).
