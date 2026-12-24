@@ -18,10 +18,12 @@
 #include <malloc.h>
 #include <psapi.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -846,6 +848,72 @@ bool commit_physical_pages(const uint64_t* page_array, size_t count) {
         first = last;
     }
     return true;
+}
+
+namespace {
+
+// With g_phys_mutex held. Walks `pages` from `offset` bytes into the first page for `size` bytes, committing each
+// page's backing and handing each chunk's backing address and length to `visit` in order. False for an unknown page,
+// a page number of 0 (unmapped), an out-of-range offset, or too few entries.
+bool walk_physical_pages(const uint64_t* page_array, size_t page_count, size_t offset, size_t size,
+                         const std::function<bool(uint8_t*, size_t)>& visit) {
+    if (offset >= kPhysicalPageSize || (size && !page_array)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    const size_t needed = (offset + size + kPhysicalPageSize - 1) / kPhysicalPageSize;
+    if (needed > page_count) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    size_t done = 0;
+    for (size_t i = 0; i < needed; ++i) {
+        const auto it = g_pages.find(page_array[i]);
+        if (it == g_pages.end() || !it->second.section->scratch) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        const size_t in_page = i == 0 ? offset : 0;
+        const size_t chunk = (std::min)(kPhysicalPageSize - in_page, size - done);
+        uint8_t* const backing = static_cast<uint8_t*>(it->second.section->scratch) + it->second.offset;
+        if (!VirtualAlloc(backing, kPhysicalPageSize, MEM_COMMIT, PAGE_READWRITE)) return false;
+        if (!visit(backing + in_page, chunk)) return false;
+        done += chunk;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool write_physical_pages(const uint64_t* page_array, size_t page_count, size_t offset, const void* data,
+                          size_t size) {
+    if (size && !data) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    const auto* const bytes = static_cast<const uint8_t*>(data);
+    size_t done = 0;
+    const std::lock_guard lock(g_phys_mutex);
+    return walk_physical_pages(page_array, page_count, offset, size, [&](uint8_t* dst, size_t chunk) {
+        std::memcpy(dst, bytes + done, chunk);
+        done += chunk;
+        return true;
+    });
+}
+
+bool read_physical_pages(const uint64_t* page_array, size_t page_count, size_t offset, void* data, size_t size) {
+    if (size && !data) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    auto* const bytes = static_cast<uint8_t*>(data);
+    size_t done = 0;
+    const std::lock_guard lock(g_phys_mutex);
+    return walk_physical_pages(page_array, page_count, offset, size, [&](uint8_t* src, size_t chunk) {
+        std::memcpy(bytes + done, src, chunk);
+        done += chunk;
+        return true;
+    });
 }
 
 }
