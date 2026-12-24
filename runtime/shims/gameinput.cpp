@@ -2726,5 +2726,9 @@ void set_hid_backend(const HidBackend* backend) { g_hid = backend ? backend : &k
 
 SHIM_TABLE(gameinput,
     {"gameinput.dll", "GameInputCreate", reinterpret_cast<void*>(&GameInputCreate)},
+    // The retail executable imports GameInput.dll by ordinal (#1 = GameInputCreate), so the shim must claim it
+    // under that key too: without it the loader falls through to the host's GameInput.dll (absent on console, and
+    // a failing stub under Wine), and the title asserts when GameInputCreate returns an error or leaves out null.
+    {"gameinput.dll", "#1", reinterpret_cast<void*>(&GameInputCreate)},
     {"xgameruntime.dll", "GameInputCreate", reinterpret_cast<void*>(&GameInputCreate)},
 );
