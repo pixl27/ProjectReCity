@@ -2,8 +2,9 @@
 
 Measured state of `tools/rpf9dump models` on the Xbox Series 1.0.2.1 package, and the
 upstream `rpf9-explorer` fixes that close it. The fixes are merged upstream and the submodule is
-pinned at `e293917`, where a full ten-archive re-count recovers **382,781 models** (**0 decode
-failures**), up from 350,251 at `917e9b9` and 190,792 at `c3708fb`.
+pinned at `cab9bb6`, where a full ten-archive re-count recovers **384,003 models** (**0 recovery
+rejects**, one non-model candidate), up from 382,781 at `e293917`, 350,251 at `917e9b9` and
+190,792 at `c3708fb`.
 
 Before the fix, the exporter did not reject any vertex or index layout in the tested archives. It
 dropped valid models in three validation paths, all in `third_party/rpf9-explorer` at commit
@@ -22,8 +23,11 @@ bone-palette indices, probe-count parity, and zero-radius drawables) plus BCPack
 decoding (PR #7). A full ten-archive re-count at `e293917` recovers **382,781 models** (**+32,530**
 over `917e9b9`'s 350,251) with **0 decode failures**, **55,417 fragments** and **2,636,248,990
 triangles** (the `levels.rpf` cells from a full export, see the table note), and the earlier
-`917e9b9`, `c3708fb`, and `48557ea` measurements are kept below as controls. This page records the
-measured state; it is not a competing patch.
+`917e9b9`, `c3708fb`, and `48557ea` measurements are kept below as controls. The submodule bump to
+`cab9bb6` (#24) adds upstream `4ec561b` ("Recover fragments with short secondary LOD palettes");
+a re-count at `cab9bb6` recovers **384,003 models** with **0 recovery rejects** (**+1,222** rows
+over `e293917`; see the re-count table below). This page records the measured state; it is not a
+competing patch.
 
 PR #1 reports 190,792 of 190,792 recognized candidates across the ten archives configured in
 ReCity, including 169 previously rejected candidates (also verified after archive readback). A
@@ -104,16 +108,47 @@ What moved between `917e9b9` and `e293917`:
   [rpf9-explorer#12](https://github.com/breadbbbb/rpf9-explorer/pull/12) recovers all 11 zero-radius
   dictionary children in `core_restofworld` (797 → 808); `story000_restofworld.rpf` already
   recovered its 3 models at `917e9b9`, so its delta is 0.
-- **Remaining 72 rejects (down from 1,282 at `917e9b9`).** Aside from the single texture-dictionary
-  candidate in `textures.rpf`, all 71 remaining rejects are in `levels.rpf` (0 texture dictionaries,
-  0 zlib checksum errors). Sampled headers are fragment candidates (`LooksLikeFragment == true`)
-  whose `ProbeRequiredExtents` reports `MetadataComplete == false` on the first zlib block with
-  `RequiredSystemBytes` extending into subsequent 16-byte-aligned zlib continuation blocks.
+- **Remaining 72 rejects at `e293917` (down from 1,282 at `917e9b9`).** Aside from the single
+  texture-dictionary candidate in `textures.rpf`, all 71 remaining rejects are in `levels.rpf`
+  (0 texture dictionaries, 0 zlib checksum errors). Sampled headers are fragment candidates
+  (`LooksLikeFragment == true`) whose `ProbeRequiredExtents` reports `MetadataComplete == false`
+  on the first zlib block with `RequiredSystemBytes` extending into subsequent 16-byte-aligned
+  zlib continuation blocks. At `cab9bb6` those 71 recover (`4ec561b`), leaving only the single
+  `textures.rpf` non-model candidate.
 
 Method checks: sharded 4 MiB `FindCandidateOffsets` was verified exact-equal against the
 single-threaded scan on `packs.rpf` (`26,389 == 26,389`), and `tools/rpf9dump models` end-to-end
 OBJ + manifest export was spot-checked on `story000_restofworld.rpf` (`ok=3 fail=0 skip=0`) and
 `data.rpf` (`ok=3175 fail=0 skip=0`).
+
+### Re-count at `cab9bb6`
+
+A fresh scan and recovery at upstream `cab9bb6` (the submodule bump in #24; no index cache, the
+same ten-archive scope as above) with `Rpf9ModelRecovery.FindCandidateOffsets` and
+`RecoverAtOffsets` per archive, on .NET 8 Release. "Rows" is the number of recovered entries
+(one model per entry; recovery entries, not a full `RageModelDecoder.Decode` readback):
+
+| Archive | Candidates | Recovered offsets | Rows | Delta vs `e293917` | Rejects |
+|---|---:|---:|---:|---:|---:|
+| `common.rpf` | 0 | 0 | 0 | 0 | 0 |
+| `textures.rpf` | 1 | 0 | 0 | 0 | 1 (not a model) |
+| `data.rpf` | 2,921 | 2,921 | 3,175 | 0 | 0 |
+| `pack/shared_minigame000/...` | 1,060 | 1,060 | 1,296 | +2 | 0 |
+| `pack/core_restofworld/...` | 924 | 924 | 936 | 0 | 0 |
+| `pack/story000_restofworld/...` | 1 | 1 | 3 | 0 | 0 |
+| `pack/story000/story000.rpf` | 4,195 | 4,195 | 7,461 | 0 | 0 |
+| `packs.rpf` | 27,288 | 27,288 | 27,484 | +899 | 0 |
+| `levels.rpf` | 235,580 | 235,580 | 343,648 | +321 | 0 |
+| `pack/core_restofworld001/...`, `story000_script.rpf` | 0 | 0 | 0 | 0 | 0 |
+| **Total** | **271,970** | **271,969** | **384,003** | **+1,222** | **1 (non-model)** |
+
+Upstream now scans every 16-byte boundary, which is where the higher candidate counts in
+`packs.rpf` (26,389 → 27,288), `levels.rpf` (235,330 → 235,580) and `shared_minigame000`
+(1,058 → 1,060) come from. Every candidate recovers an entry except the single `textures.rpf`
+texture-dictionary candidate, whose `ProbeRequiredExtents` is `null` on every zlib-block split
+(same as at `e293917`); the 71 `levels.rpf` rejects at `e293917` recover through
+`ProbeFragmentAtDeclaredSplit` (`4ec561b`), verified by recovering those exact 71 offsets at
+`cab9bb6` (71/71). No archive has a recovery reject.
 
 ### Other archives at `917e9b9`
 
