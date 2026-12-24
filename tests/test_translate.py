@@ -299,11 +299,12 @@ def test_cs_store_packed_atomic_pointers(make_shader):
         assert defs[index] == "OpConstant %uint 0"
 
 
-def test_compute_thread_group_size_sgpr_is_rejected(make_shader):
-    """TG_SIZE_EN (RSRC2 bit 10) adds an SGPR the translator doesn't model."""
+def test_compute_thread_group_size_sgpr_translates(make_shader):
+    """TG_SIZE_EN (RSRC2 bit 10) adds the thread-group SGPR after the workgroup ids; the prologue writes it."""
     shader = make_shader("s_endpgm\n", name="cs_test", cs_header=(0x8088 | 1 << 10, (64, 1, 1)))
-    with pytest.raises(rdna2spirv.Unsupported):
-        shader.translate()
+    module = shader.translate()
+    shader.validate(module)
+    assert "%tgs_v = OpBitwiseOr %uint %tgs_ws" in module
 
 
 @pytest.mark.parametrize("group", [(0, 1, 1), (2048, 1, 1)], ids=["empty", "over-1024"])

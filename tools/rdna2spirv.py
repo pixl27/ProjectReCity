@@ -15998,6 +15998,30 @@ def assemble(gen):
         for c in range(gen.cs["tid"] + 1):
             fn += [f"%li{c} = OpCompositeExtract %uint %lci {c}",
                    f"%lip{c} = OpAccessChain %_ptr_Function_uint %vgpr {gen.cu(c)}", f"OpStore %lip{c} %li{c}"]
+        if gen.cs["tg_size"]:
+            # TG_SIZE_EN: the SGPR after the user data and the enabled workgroup ids. Bits [5:0] hold the waves in
+            # the group and bits [11:6] this wave's index in it, the fields Mesa's ac_nir_lower_intrinsics_to_args.c
+            # reads for GFX6-10 (load_num_subgroups = tg_size[5:0], load_subgroup_id = tg_size[11:6]) and the
+            # pipeline library's programs read as `s_and_b32 sN, sTG, 0xfc0` followed by v_mbcnt. Thread i is in
+            # wave i / W (W = 64 or 32), the rule s_get_waveid_in_workgroup uses. Bits above 11 are 0.
+            sx, sy, sz = gen.cs["size"]
+            wave = 64 if gen.wave64 else 32
+            waves = -(-(sx * sy * sz) // wave) & 0x3F
+            cur = "%li0"
+            if gen.cs["tid"] >= 1:
+                fn.append(f"%tgs_y = OpIMul %uint %li1 {gen.cu(sx)}")
+                fn.append(f"%tgs_a = OpIAdd %uint {cur} %tgs_y")
+                cur = "%tgs_a"
+            if gen.cs["tid"] >= 2:
+                fn.append(f"%tgs_z = OpIMul %uint %li2 {gen.cu(sx * sy)}")
+                fn.append(f"%tgs_b = OpIAdd %uint {cur} %tgs_z")
+                cur = "%tgs_b"
+            w = gen.cs["user"] + len(gen.cs["tgid"])
+            fn += [f"%tgs_wi = OpShiftRightLogical %uint {cur} {gen.cu(6 if gen.wave64 else 5)}",
+                   f"%tgs_ws = OpShiftLeftLogical %uint %tgs_wi {gen.cu(6)}",
+                   f"%tgs_v = OpBitwiseOr %uint %tgs_ws {gen.cu(waves)}",
+                   f"%tgs_p = OpAccessChain %_ptr_Function_uint %sgpr {gen.cu(w)}",
+                   "OpStore %tgs_p %tgs_v"]
     if gen.frag_inputs:
         fn += ["%fc = OpLoad %v4float %frag_coord"]
         if bary:
@@ -17412,17 +17436,15 @@ def translate(path):
         # the SGPRs all 2,689 CS read before writing: 2,540 stay inside it, the other 149 overshoot only through
         # loop-carried registers of the straight-line check; docs/design.md): USER_SGPR [5:1], TGID_X/Y/Z_EN [9:7],
         # TG_SIZE_EN [10], TIDIG_COMP_CNT [12:11]. Words 0x13C/0x140/0x144 are the thread-group size. Layout (Mesa
-        # radv_shader_args.c): s0..user-1 = user data, then the enabled workgroup ids; v0, v1, v2 = thread id x, y, z
-        # (separate VGPRs on GFX10). An FSPX program (the FidelityFX DLL's shaders) carries the same two fields in its
-        # kind-0 entry (docs/fspx.md).
+        # radv_shader_args.c): s0..user-1 = user data, then the enabled workgroup ids, then the thread-group word
+        # when TG_SIZE_EN is set; v0, v1, v2 = thread id x, y, z (separate VGPRs on GFX10). An FSPX program (the
+        # FidelityFX DLL's shaders) carries the same two fields in its kind-0 entry (docs/fspx.md).
         rsrc2, lx, ly, lz = cs_dispatch_state(path, info["name"])
-        if (rsrc2 >> 10) & 1:
-            raise Unsupported("CS thread-group-size SGPR")
         if not (1 <= lx * ly * lz <= 1024):
             raise Unsupported("CS group size")
         user = (rsrc2 >> 1) & 31
         g.cs = {"user": user, "tgid": [c for c in range(3) if (rsrc2 >> (7 + c)) & 1],
-                "tid": (rsrc2 >> 11) & 3, "size": (lx, ly, lz)}
+                "tid": (rsrc2 >> 11) & 3, "size": (lx, ly, lz), "tg_size": bool((rsrc2 >> 10) & 1)}
         # LDS_SIZE [23:15] in 512-byte units. All 485 LDS-using corpus CS stay inside it; a constant offset past it,
         # which RDNA2 treats as out of range, is bounds-checked below (SHADER-309).
         need = ((rsrc2 >> 15) & 0x1FF) * 128
