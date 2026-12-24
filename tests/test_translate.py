@@ -309,6 +309,27 @@ def test_wave32_vcmp_to_vcc_hi_translates(make_shader):
     assert "OpStore %vcc_hi %" in module
 
 
+def test_wave32_saveexec_to_vcc_hi_translates(make_shader):
+    """In wave32 VCC_HI is an ordinary scalar data register: s_or_saveexec_b32 may save EXEC there, and a later
+    mask operand (v_cndmask) reads it back from %vcc_hi."""
+    asm = ("\ts_mov_b32 exec_lo, 0xf\n\ts_or_saveexec_b32 vcc_hi, -1\n\tv_cndmask_b32_e64 v0, 0, 1, vcc_hi\n"
+           "\ts_mov_b32 exec_lo, vcc_hi\n\ts_endpgm\n")
+    shader = make_shader(asm, name="cs_saveexec_vcc_hi")
+    module = shader.translate()
+    shader.validate(module)
+    assert "OpStore %vcc_hi %" in module
+    assert "OpLoad %uint %vcc_hi" in module
+
+
+def test_lds_append_translates(make_shader):
+    """ds_append: a wave-scalar append to M0 + offset; the atomic runs in lane 0 and is broadcast."""
+    asm = "\tds_append v4 offset:8\n\ts_endpgm\n"
+    shader = make_shader(asm, name="cs_ds_append")
+    module = shader.translate()
+    shader.validate(module)
+    assert "OpAtomicIAdd" in module
+
+
 def test_compute_thread_group_size_sgpr_translates(make_shader):
     """TG_SIZE_EN (RSRC2 bit 10) adds the thread-group SGPR after the workgroup ids; the prologue writes it."""
     shader = make_shader("s_endpgm\n", name="cs_test", cs_header=(0x8088 | 1 << 10, (64, 1, 1)))

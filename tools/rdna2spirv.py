@@ -4964,6 +4964,34 @@ class Gen:
         if self.stage not in ("cs", "ms"):
             raise Unsupported(op + " outside compute")
         self.uses_lds = True
+        if op == "ds_append":
+            # RDNA2 ISA: a scalar DS operation. The base address comes from M0 (plus offset bytes); the wave adds
+            # BITCOUNT(EXEC), the number of active lanes, to that dword once and returns the old value in VDST.
+            # Lane 0 performs the atomic and all lanes read its result through a wave shuffle.
+            off = self.mod_int(mods, "offset", 0)
+            sc, sem = self.cu(2), self.cu(0)
+            lo, hi = self.wave_mask({"k": "special", "t": "exec"})
+            c1, c2, delta = self.tmp(), self.tmp(), self.tmp()
+            self.emit(f"{c1} = OpBitCount %uint {lo}")
+            self.emit(f"{c2} = OpBitCount %uint {hi}")
+            self.emit(f"{delta} = OpIAdd %uint {c1} {c2}")
+            leader = self.tmp()
+            self.emit(f"{leader} = OpIEqual %bool {self.wave_lane()} {self.cu(0)}")
+            m0v, val, lbl_do, lbl_end = self.tmp(), self.tmp(), self.tmp(), self.tmp()
+            self.emit(f"{m0v} = OpLoad %uint %m0")
+            pre = self.current_label_placeholder()
+            self.emit(f"OpSelectionMerge {lbl_end} None")
+            self.emit(f"OpBranchConditional {leader} {lbl_do} {lbl_end}")
+            self.emit(f"{lbl_do} = OpLabel")
+            old0 = self.lds_atomic(m0v, off, f"OpAtomicIAdd %uint {{p}} {sc} {sem} {delta}")
+            done = self.current_label_placeholder()
+            self.emit(f"OpBranch {lbl_end}")
+            self.emit(f"{lbl_end} = OpLabel")
+            self.emit(f"{val} = OpPhi %uint {old0} {done} {self.cu(0)} {pre}")
+            old = self.tmp()
+            self.g_shuffle(old, val, self.cu(0))
+            self.dst(a[0], old)
+            return
         rtn = "_rtn_" in op
         name = op if op == "ds_wrxchg_rtn_b32" else op.replace("_rtn_", "_")
         act = self.active_b()
@@ -6391,7 +6419,10 @@ class Gen:
             return self.cu(0)
         if a["k"] == "special" and a["t"] in ("vcc", "vcc_lo", "vcc_hi"):
             v = self.tmp()
-            self.emit(f"{v} = OpLoad %uint %vcc")
+            # In wave32 VCC_HI is a scalar register of its own (a saved EXEC mask written by saveexec, or a
+            # compare result): mask operands read %vcc_hi. In wave64 it is the upper half of %vcc.
+            src = "%vcc_hi" if (a["t"] == "vcc_hi" and not self.wave64) else "%vcc"
+            self.emit(f"{v} = OpLoad %uint {src}")
             return v
         if a["k"] == "special" and a["t"] in ("exec", "exec_lo", "exec_hi"):
             return self.exec_value()
@@ -6507,6 +6538,12 @@ class Gen:
                 self.store_reg("sgpr", d["r"] + 1, v)
         elif d["k"] == "special" and d["t"] in ("vcc", "vcc_lo"):
             self.emit(f"OpStore %vcc {v}")
+        elif d["k"] == "special" and d["t"] == "vcc_hi":
+            # In wave32 VCC_HI is an ordinary scalar register; a mask written there (s_or_saveexec_b32 vcc_hi,
+            # ...) is read back by a later v_cndmask or s_mov_b32 exec_lo from %vcc_hi.
+            if self.wave64:
+                self.put_mask(d, v, "hi")
+            self.emit(f"OpStore %vcc_hi {v}")
         else:
             raise Unsupported("mask destination")
 
