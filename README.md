@@ -4,103 +4,152 @@
 
 # Project ReCity
 
-**The next big open-world city, rebuilt natively for the PC — from the copy you already own.**
-
-A static recompilation of Grand Theft Auto VI (Xbox Series, v1.0.2.1) into a native Windows program with a Vulkan
-renderer. You bring the game. ReCity brings the toolchain.
+**GTA VI on your PC, from the copy you already own, built for frame generation that feels right on a mid-range PC.**
 
 [![CI](https://github.com/pixl27/ProjectReCity/actions/workflows/ci.yml/badge.svg)](https://github.com/pixl27/ProjectReCity/actions/workflows/ci.yml)
-[![Runtime](https://github.com/pixl27/ProjectReCity/actions/workflows/runtime.yml/badge.svg)](https://github.com/pixl27/ProjectReCity/actions/workflows/runtime.yml)
 [![No game data](https://github.com/pixl27/ProjectReCity/actions/workflows/no-game-data.yml/badge.svg)](https://github.com/pixl27/ProjectReCity/actions/workflows/no-game-data.yml)
 ![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
-![Status: pre-boot](https://img.shields.io/badge/status-pre--boot-orange)
+![Latest: 2026.12.24](https://img.shields.io/badge/latest-2026.12.24-brightgreen)
 
-[Play it today](#-play-it-today-recity) · [Quick start](#-quick-start) · [Where we are](#-where-we-are) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) ·
-[Building in depth](docs/BUILDING.md) · [Contribute](#-join-in)
+[Download](#download) · [Tested on](#tested-on) · [Install](#install) · [The launcher](#the-launcher) ·
+[What's new](#whats-new-in-20261224) · [The recompilation](#the-recompilation-toolchain)
 
 </div>
 
 ---
 
-## 🎮 Play it today: ReCity
+Project ReCity plays today through **[ReCity](https://github.com/pixl27/recity)**, our fork of
+[LarpCity (`larp`)](https://github.com/larpcity/larp) that runs your own copy of the Xbox Series build of GTA VI on
+Windows. Its focus is **frame generation that feels right on a mid-range PC**: even frame pacing, lower latency and
+fewer artifacts, rather than a bigger number on the fps counter. It comes with a launcher that sets the game up,
+keeps track of your sessions and screenshots, and updates itself.
 
-The recompilation below does not boot yet. To play now, use **[ReCity](https://github.com/pixl27/recity)**, our
-fork of [LarpCity (`larp`)](https://github.com/larpcity/larp) that runs your own copy of the Xbox Series build on
-Windows. It is built for **frame generation that feels right on a mid-range PC**:
+**No game files are included or downloaded.** You need your own copy of the game (the folder that contains
+`game_scarlett_master.exe`). This project is not affiliated with or endorsed by the game's developer or publisher.
 
-- DLSS and XeSS frame generation on RTX 20/30 cards (2x to 4x, *Auto* picks the multiplier), FSR on any card.
-- Frame pacing fixed with VSync off: 84-87 % of frame gaps within 3 ms of the ideal.
-- Lower frame-generation latency: ~122 ms → ~105 ms (*Reduced*, default) → ~97 ms (*Minimal*), controller to
-  screen, XeSS 3x.
-- Reflex 2 Frame Warp without the smeared edge strip; rain that falls and keeps its streaks under DLSS.
-- A launcher (`ReCity.exe`) that sets the game up, tracks sessions and screenshots, and updates itself.
+## Built for frame generation
 
-Measured on a Ryzen 5 5500, RTX 3060 Ti (8 GB), 16 GB RAM, 1080p 100 Hz: roughly 20-25 fps walking around the city,
-about 60-85 frames shown with frame generation. Details in [ReCity's README](https://github.com/pixl27/recity#tested-on).
+- **DLSS and XeSS frame generation on RTX 20/30 cards**, 2x to 4x, and FSR frame generation on any card.
+  *Auto* picks 4x when the game drops under ~20 fps and 3x above ~24.5; switching between them caused no hitch
+  that could be measured.
+- **Frame pacing fix.** With VSync off, generated frames used to arrive in bursts. larp now spaces them itself:
+  84-87 % of frame gaps land within 3 ms of the ideal.
+- **Lower frame-generation latency.** Frame generation could leave a whole frame queued on the GPU. ReCity reads
+  the controller later, so the GPU keeps only ~12 ms of work ahead (*Reduced*, the default) or ~8 ms (*Minimal*).
+- **Reflex 2 Frame Warp without edge artifacts.** The game renders a margin outside the screen, so turning shows
+  real pixels at the edge instead of a smeared strip.
+- **DLSS Ray Reconstruction** (`LARP_RR=1`, on in the release's `launcher.json`), with the camera of the right frame.
+- **Rain fix.** Rain actually falls, and DLSS no longer erases the streaks (preset M).
 
-**[Download the latest release](https://github.com/pixl27/recity/releases/latest)** (mirror:
-[git.gtahub.st](https://git.gtahub.st/pixl27/recity/releases)). No game files are included: you need your own copy.
+## Tested on
 
-## 🌆 The idea
+Every figure here was measured on one PC. Your results depend on your hardware.
 
-Consoles and PCs now speak the same CPU language. The Xbox Series runs x86-64, so the game's machine code does not
-need an emulator: ReCity loads it like any Windows program and swaps the console's system libraries for its own.
-What *does* need translating is the graphics: every precompiled AMD RDNA2 GPU program in the game is rewritten as
-SPIR-V and handed to Vulkan, and the console's flavour of Direct3D 12 is rebuilt on top of Vulkan.
+| | |
+|---|---|
+| CPU | AMD Ryzen 5 5500 |
+| GPU | NVIDIA RTX 3060 Ti (8 GB) |
+| RAM | 16 GB |
+| Display | 1080p, 100 Hz, VSync off |
+| Settings | DLSS Quality, XeSS frame generation (Auto), Reflex Boost, streaming memory 3000 MB |
 
-```mermaid
-flowchart LR
-    A[Your Xbox Series package] --> B{make_game.py}
-    B --> C[Shaders<br/>RDNA2 ➜ SPIR-V]
-    B --> D[Assets<br/>models · textures · audio]
-    B --> E[Runtime<br/>gta6rt loader + shims]
-    C --> F[Pipeline cache<br/>for your GPU]
-    E --> G((Native PC build<br/>Documents\ReCity))
-    D --> G
-    F --> G
+| Measure | Result |
+|---|---|
+| Game frame rate, walking around the city | roughly 20-25 fps |
+| Frames shown with frame generation (3x / 4x) | about 60-85 per second |
+| Controller to screen, median, XeSS 3x, walking | ~122 ms *Normal* → ~105 ms *Reduced* → ~97 ms *Minimal* (about 1 ms more per frame) |
+| Generated frame gaps within 3 ms of ideal (VSync off) | 84-87 % |
+| Camera lag when turning, with Frame Warp | about 47 % less, no measurable fps loss |
+| Frames of 60 ms or more while travelling fast | 12 and 18 → none (two alternated pairs of runs); 99th percentile 17.9 → 15.8 ms |
+| Freeze when the world appears | 0.85 s → 0.35 s on average, no white flash |
+
+Frame generation makes the game smooth and responsive for its base frame rate, but that base is still the limit:
+on this hardware the game does not reach a native 30 fps.
+
+## Download
+
+**[ReCity 2026.12.24](https://github.com/pixl27/ProjectReCity/releases/latest)**: get
+`ReCity-2026.12.24-windows.zip` from this repository's Releases, or from
+[pixl27/recity](https://github.com/pixl27/recity/releases) (mirror:
+[git.gtahub.st/pixl27/recity](https://git.gtahub.st/pixl27/recity/releases), in three parts). Each release lists the
+SHA-256 of its zip and of `larp\ReCityGame.exe`.
+
+## What's new in 2026.12.24
+
+- **Long frames while travelling fast are gone** in the flights measured, and the world appears with a shorter
+  freeze (see [Tested on](#tested-on)).
+- **DLSS Ray Reconstruction** (INT8, *Mixed*), `nvngx_dlssd.dll` included.
+- **About 350 MB less video memory** for the title's small buffers.
+- **Fixes and translator work from vodka 0.7.3 to 0.9.0 and larp-more-better 0.8.0**, adapted to this engine.
+- **Frame rate cap** set by `LARP_FRAME_RATE` in `launcher.json` (120 by default).
+- **Launcher**: a *Mods* card with the switches of [StreetLaw](https://github.com/pixl27/StreetLaw), an
+  experimental police mod that now ships in `mods\`.
+
+Not checked yet: dense city, driving and night with these changes, and reflections by eye. The shader translator
+changed, so the first start after an update compiles the shaders again. Updating with the launcher keeps your
+`launcher.json`: copy the new `LARP_RR`, `LARP_FRAME_RATE` and `LARP_SECONDARY_MIP_BIAS` lines from the zip's.
+
+## Install
+
+1. Install the [.NET 9 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/9.0) if you don't have it.
+2. Extract the zip to a folder of your own, not inside the game folder, on a drive with free space: the shader
+   cache is written to `cache\` next to the launcher.
+3. Run `ReCity.exe`. The first time, it asks for your game folder and remembers it.
+4. Press **Play**. The first start compiles shaders and takes a while; later starts reuse `cache\`.
+
+## The launcher
+
+| Page | What it does |
+|---|---|
+| **Play** | Start the game, see whether everything it needs is in place, your play time and latest screenshots. The banner shows the artwork that ships with your copy of the game and your own screenshots. |
+| **Screenshots** | Press **F12** while playing to save a screenshot (the launcher must stay open). Browse, copy, open or delete them. Xbox Game Bar captures of the game show up too. |
+| **Sessions** | Every session with its length and the settings it used, totals, and a chart of the last 14 days. |
+| **Settings** | Frame rate, frame generation (FSR, DLSS, XeSS), upscaler, resolution, NVIDIA Reflex and Frame Warp, world density, controllers, the NVIDIA shader heap, mods, and your game folder. |
+| **Updates** | Checks GitHub for a new release, downloads it, checks its SHA-256 and installs it. Your settings, saves, shader cache, screenshots and session history are kept. |
+
+In game: **F12** screenshot · **F9** performance panel · **F10** larp's settings menu · **F7** first-person view ·
+**Alt+Enter** full screen.
+
+## What's in the release
+
+| Path | Contents |
+|---|---|
+| `ReCity.exe`, `launcher.json` | The launcher and its settings (`Env` holds `LARP_*` switches passed to the game). |
+| `larp\` | `ReCityGame.exe` (larp), DLSS and Ray Reconstruction, FSR, the D3D12 runtime, SDL3, replacement shaders. |
+| `larp\dlssg_sm86\`, `winmm.dll`, `dlssg_sm86.ini` | DLSS and XeSS frame generation on RTX 20 and 30 cards (third-party). |
+| `mods\` | VarIable Weather (third-party) and StreetLaw 0.1.0. Delete a mod's `.dll` to turn it off. |
+
+Folders created next to the launcher: `data\` (saves, `settings.ini`), `cache\`, `logs\`, `screenshots\`.
+
+## Caveats
+
+- The first start compiles shaders and takes a while.
+- Tuned and tested on NVIDIA; AMD is untested.
+- Frame Warp's margin assumes a 16:9 screen.
+- The frame-generation proxy (`dlssg_sm86`) and the weather mod are third-party; StreetLaw is experimental.
+
+Feedback and logs are welcome, especially from other graphics cards.
+
+## Build ReCity from source
+
+ReCity's source is in [pixl27/recity](https://github.com/pixl27/recity):
+
+```powershell
+cargo build --release -p larp                                   # larp.exe, shipped as larp\ReCityGame.exe
+dotnet publish tools/launcher -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true
 ```
 
-Everything happens locally. Nothing from the game is in this repository, nothing is downloaded, and nothing the build
-produces should ever leave your machine.
+---
 
-> [!WARNING]
-> **ReCity contains no game files, no keys and no executable, and it will not tell you how to obtain them.** It only
-> reads a package whose files are already plain on disk; it does not decrypt anything or bypass any protection. The
-> shaders, assets and saves it generates come from *your* copy — keep them to yourself.
+## The recompilation toolchain
 
-## 📍 Where we are
+This repository also holds the long-term project: a static recompilation of the Xbox Series build (v1.0.2.1) into
+a native Windows program with a Vulkan renderer, built on your PC from your copy. **It does not boot the game yet**;
+ReCity above is how to play today.
 
-**The game does not boot yet.** Everything that can be prepared without the game's executable is prepared, so the
-first real boot attempt can start the day a developer has one.
-
-This table includes the upstream Leonida work merged on 2026-11-24 (Leonida `2d53a80`, 2026-11-23; see
-[License and credits](#license-and-credits)).
-
-| Area | Progress | Notes |
-|---|---|---|
-| 🔍 Copy detection & checks | ![100%](https://img.shields.io/badge/-done-brightgreen) | v1.0.2.1, every file's size and SHA-256 |
-| 🎨 Shader extraction | ![100%](https://img.shields.io/badge/-26%2C503%2F26%2C503-brightgreen) | carve → unpack → disassemble |
-| 🧠 Shader translation (RDNA2 → SPIR-V) | ![100%](https://img.shields.io/badge/-26%2C503%2F26%2C503-brightgreen) | all translated with LLVM 23 (Linux and Windows); all pass `spirv-val` since `dcd8ecf` fixed the last two (Leonida's reruns) |
-| 🌊 Wave64 on NVIDIA / Intel | ![partial](https://img.shields.io/badge/-partial-yellow) | compute & mesh exact via emulation; VS/PS/GS cross-half ops approximate |
-| 🧪 Translator on real GPUs | ![partial](https://img.shields.io/badge/-30%2B%20GPU%2Fdriver%20combos-yellow) | NVIDIA Turing→Blackwell, AMD GCN3→RDNA4, Intel, Apple M1, llvmpipe |
-| 🧱 Models | ![mostly](https://img.shields.io/badge/-382%2C781%20decoded-yellowgreen) | OBJ with names, UVs, materials; zero decode failures over ten archives; full `levels.rpf` OBJ export pending |
-| 🖼️ Textures | ![mostly](https://img.shields.io/badge/-mostly-yellowgreen) | DDS export; clean-room BCPack decoder for BC1–BC7; chunks that need a history table are recorded, not guessed |
-| 🔊 Audio | ![100%](https://img.shields.io/badge/-done-brightgreen) | lossless Ogg Opus, PCM WAV, XMA2 via ffmpeg |
-| 📻 Radio & music data | ![partial](https://img.shields.io/badge/-measured-yellow) | 1,589 records with exact durations; no per-track offsets |
-| ⚙️ Loader & system shims | ![partial](https://img.shields.io/badge/-stand--in%20only-yellow) | runs a test executable end to end; controllers through GameInput on SDL3; `--trace-d3d12`; Leonida's contributors report boot attempts reaching the 13th known stop ([docs/retail_boot_chain.md](docs/retail_boot_chain.md)), not reproduced here |
-| 🖥️ Xbox D3D12 → Vulkan | ![partial](https://img.shields.io/badge/-in%20progress-orange) | resources, root signatures, pipelines and draws run on Vulkan; `PresentX` wired; console list tail and descriptor-table records still open |
-| 🌐 Ray tracing (BVH) | ![partial](https://img.shields.io/badge/-in%20progress-orange) | BLAS/TLAS built on the GPU in the console's BVH4 layout; serialization not done |
-| 🧩 Mods | ![partial](https://img.shields.io/badge/-early-yellow) | `Mods.bat` manager, archetype swaps and first-person camera loaded; they take effect once the game's lookup is hooked |
-| 🎮 Playable | ![no](https://img.shields.io/badge/-not%20yet-red) | not through this recompilation; [ReCity](#-play-it-today-recity) plays today |
-
-The full breakdown, with the evidence behind every line, lives in [ROADMAP.md](ROADMAP.md). To measure the state of
-your own checkout, run `python -I tools/progress_dashboard.py --out <folder outside the repo>`
-([notes](docs/progress_dashboard.md)).
-
-## 🚀 Quick start
-
-You need your own copy of the Xbox Series package (v1.0.2.1), a Windows 10/11 PC and roughly **400 GB** of scratch
-space (as Windows Explorer counts it; `--work` puts it on another drive).
+The game's x86-64 code is loaded like a Windows program with the console's system libraries swapped for shims;
+every RDNA2 GPU program is translated to SPIR-V (26,503 of 26,503, all passing `spirv-val`), and the console's
+Direct3D 12 is being rebuilt on Vulkan. Models, textures and audio are exported from your own package.
 
 ```powershell
 git clone --recursive https://github.com/pixl27/ProjectReCity
@@ -108,112 +157,39 @@ cd ProjectReCity
 .\Build.bat
 ```
 
-`Build.bat` hunts for your game folder (Downloads, Desktop, Documents, Games, your home folder and every drive root),
-checks the tools below, and writes the result to `Documents\ReCity`. Interrupted? Run it again — it picks up where it
-stopped.
+It needs your own copy of the package, about 400 GB of scratch space and the tools listed in
+[docs/BUILDING.md](docs/BUILDING.md). The state of each part, with its evidence, is in [ROADMAP.md](ROADMAP.md);
+the changes in [CHANGELOG.md](CHANGELOG.md).
 
-<details>
-<summary><b>Tools to install first</b></summary>
+> [!WARNING]
+> **Project ReCity contains no game files, no keys and no executable, and it will not tell you how to obtain
+> them.** It only reads a package whose files are already plain on disk; it does not decrypt anything or bypass any
+> protection. What it generates comes from *your* copy: keep it to yourself.
 
-| Tool | Why |
-|---|---|
-| [Python 3.12+](https://www.python.org/downloads/) | runs the build (tick *Add python.exe to PATH*) |
-| [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) | asset exporter |
-| [Vulkan SDK](https://vulkan.lunarg.com/) | `spirv-as`, `spirv-val` |
-| LLVM 21+ **with the AMDGPU target** | shader disassembly — `scripts\build_llvm_mc.ps1` builds one for you |
-| Visual Studio 2022 (C++ workload, Windows SDK 10.0.26100+) | compiles the runtime |
-| [ffmpeg](https://ffmpeg.org/download.html) *(optional)* | XMA2 audio and `--wav` |
+To help: pick something from [ROADMAP.md](ROADMAP.md), claim it in
+[issue #1](https://github.com/pixl27/ProjectReCity/issues/1) and read [CONTRIBUTING.md](CONTRIBUTING.md) (and
+[AGENTS.md](AGENTS.md) if an AI helps you). Never attach game files, extracted assets or generated shaders to an
+issue or pull request.
 
-</details>
+## Credits and license
 
-Command-line options, Linux, Wine/Proton and the wave64 switch are covered in
-**[docs/BUILDING.md](docs/BUILDING.md)**.
+Free software under the **GNU General Public License v3.0 or later**; see [LICENSE](LICENSE). Third-party code keeps
+its own license.
 
-## 🗺️ Find your way around
-
-| You want to… | Go to |
-|---|---|
-| build or tweak the build | [docs/BUILDING.md](docs/BUILDING.md) |
-| understand the shader translator's contract | [docs/design.md](docs/design.md) |
-| follow the D3D12 → Vulkan work | [docs/d3d12_vulkan.md](docs/d3d12_vulkan.md) |
-| read up on a file format | [docs/README.md](docs/README.md) |
-| hack on the loader | [`runtime/`](runtime/README.md) |
-| see what's planned | [ROADMAP.md](ROADMAP.md) |
-
-| Folder | What lives there |
-|---|---|
-| `make_game.py`, `Build.bat` | the one-click build |
-| `Mods.bat`, `mods/` | the mod manager and example mods ([docs/modding.md](docs/modding.md)) |
-| `tools/` | shader carving, translation, asset indexing, research helpers (Python, stdlib only) |
-| `tools/rpf9dump/` | bulk asset exporter (.NET) |
-| `runtime/` | `gta6rt`: PE loader, system shims, D3D12 → Vulkan layer, tests |
-| `game/` | per-version file manifests |
-| `viewer/` | browser map viewer for the exported world |
-| `ports/` | another runtime kept side by side as a separate program: xcl (GPL-2.0-only) ([ports/README.md](ports/README.md)) |
-| `tests/` | ~3,000 unit tests that need no game data |
-
-## ❓ FAQ
-
-**Can I play it?** Not yet. See [Where we are](#-where-we-are).
-
-**Will you share a ready-made build?** No. ReCity is built on your PC from your copy, and its output must stay there.
-
-**Why Xbox and not PlayStation?** The Xbox Series CPU and executable format are close enough to Windows that the game
-code can run natively; only the system libraries and the GPU need rebuilding.
-
-**Which GPUs?** Anything with a modern Vulkan driver. AMD runs 64-wide shader waves natively; NVIDIA and Intel use the
-built-in wave64 emulation, switched on automatically.
-
-**What is actually in this repository?** Tooling only: build scripts, the shader translator, asset readers and the
-runtime. It holds no code or assets from the game, needs your own copy to do anything, and is not affiliated with
-the game's publisher.
-
-## 🤝 Join in
-
-The most valuable work right now: the first frame on screen through D3D12 → Vulkan (milestones M0–M2), wave64
-cross-half code on 32-wide GPUs, and the model layouts the decoder still rejects.
-
-1. Pick something from [ROADMAP.md](ROADMAP.md) and claim it in [issue #1](https://github.com/pixl27/ProjectReCity/issues/1).
-2. Read [CONTRIBUTING.md](CONTRIBUTING.md) (and [AGENTS.md](AGENTS.md) if an AI helps you).
-3. Run the GPU tests and post your card's results in [issue #2](https://github.com/pixl27/ProjectReCity/issues/2).
-
-Never attach game files, extracted assets or generated shaders to an issue or pull request.
-
----
-
-## License and credits
-
-Project ReCity is free software under the **GNU General Public License v3.0 or later**; see [LICENSE](LICENSE).
-Third-party code keeps its own license.
-
-- **Leonida** by ItsNotRexed and its 650+ contributors (GPL-3.0-or-later). Project ReCity is derived from it and has
-  been modified since 2026-11-22; [CHANGELOG.md](CHANGELOG.md) lists the changes. Leonida's history up to `2d53a80`
-  (2026-11-23) is merged here, every commit with its original author, date and message, so `git log` and
-  `git blame` show who wrote what. Commits after 2026-11-22 have new ids here (Leonida's `2d53a80` is `8678255`): a
-  Microsoft SDK cache committed by mistake was removed from the history (see the CHANGELOG). The original repository
-  (`ItsNotRexed/Leonida`) is no longer on GitHub; references such as "Leonida #313" in the docs are its issue and
-  pull-request numbers.
-- [GTA6-PC-Port-Archive](https://github.com/Guernica4u/GTA6-PC-Port-Archive) by Guernica4u: the preserved copy of
-  Leonida's history the merge was taken from.
-
-Another runtime ships in [`ports/`](ports/README.md) as a **separate program**, with its full history, its
-authors and its own licence. ReCity's own files (`runtime/`, `tools/`, `scripts/`, …) contain none of its code;
-what may be taken from it is in [docs/related_projects.md](docs/related_projects.md):
-
-- [xcl](https://github.com/ivall/xcl) by ivall and 60 contributors, in `ports/xcl`: an Xbox Series compatibility
-  layer for Windows, in Rust, that translates RDNA2 shaders to DXIL. **GPL-2.0-only**, which cannot be combined with
-  this project's licence: it stays a separate work next to ReCity, and only facts it measured are reused.
-
-Third-party code and references:
-
-- [rpf9-explorer](https://github.com/breadbbbb/rpf9-explorer) by breadbbbb: the RPF9 model, texture-pool and AWC
-  decoders used by `tools/rpf9dump` (git submodule).
-- [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT): GFX10 resource-descriptor layout
-  (`tools/gfx10_formats.json`) and ACO/RADV reference rules.
-- [libHttpClient](https://github.com/microsoft/libHttpClient) (MIT) by Microsoft: XTaskQueue/XAsync in
-  `third_party/xtaskqueue`.
-- [LLVM](https://llvm.org/) (AMDGPU disassembler) and [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools)
-  (assembly and validation).
+- **ReCity** builds on [LarpCity](https://github.com/larpcity/larp) and everything it credits: CNF's original
+  `larp`, [VIctory](https://github.com/Marvisak/VIctory), [Darner](https://github.com/tyr0nsur/Darner) and their
+  contributors. It also carries code adapted from two other GPL-3.0-or-later forks: vodka (`skuza-oss/vodka`) and
+  [larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better), itself built on larp-frontier.
+- **Leonida** by ItsNotRexed and its 650+ contributors (GPL-3.0-or-later). The recompilation toolchain is derived
+  from it and has been modified since 2026-11-22; [CHANGELOG.md](CHANGELOG.md) lists the changes. Leonida's history
+  up to `2d53a80` (2026-11-23) is merged here with every commit's original author, date and message (Leonida's
+  `2d53a80` is `8678255` here: a Microsoft SDK cache committed by mistake was removed from the history). The merge
+  was taken from [GTA6-PC-Port-Archive](https://github.com/Guernica4u/GTA6-PC-Port-Archive) by Guernica4u.
+- [xcl](https://github.com/ivall/xcl) by ivall and 60 contributors ships in [`ports/xcl`](ports/README.md) as a
+  **separate program** under **GPL-2.0-only**; the project's own files contain none of its code.
+- [rpf9-explorer](https://github.com/breadbbbb/rpf9-explorer) (asset decoders), [Mesa](https://gitlab.freedesktop.org/mesa/mesa)
+  (MIT, GFX10 descriptor layout and reference rules), [libHttpClient](https://github.com/microsoft/libHttpClient)
+  (MIT, XTaskQueue/XAsync), [LLVM](https://llvm.org/) and [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools).
 
 Grand Theft Auto and all related names are trademarks of their owners. This project is not affiliated with or
 endorsed by them.
