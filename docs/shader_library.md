@@ -158,6 +158,10 @@ What stops the rest, by the translator's message:
 * **90 CS: "CS thread-group-size SGPR"**: RSRC2 `TG_SIZE_EN`, which no FSSM compute shader sets. The translator
   now writes that SGPR (`design.md`, *Compute shaders*; `tests/semantic/test_cs_tg_size.py`), so these 90 no
   longer stop there; the counts above are from before that change.
+* Since that measurement the translator also accepts `v_cmp` to `vcc_hi` in wave32 (a scalar data register there)
+  and `s_bitreplicate_b64_b32` to an EXEC/VCC lane-mask destination from scalar data; the requested pipeline
+  library compute programs that stopped on those now translate too (`tests/test_translate.py`,
+  `tests/semantic/test_cs_bitreplicate_exec.py`).
 * **68 translate but fail `spirv-val`**, mostly "requires a previous definition".
 * Fewer than 30 each: `ds_append`, `s_bitreplicate_b64_b32` and `s_flbit_i32_b64` on a lane mask, `v_cmp` and mask
   destinations, 25 branches into data, 10 undecodable words that can't be re-anchored, and a few `vcc`/`ttmp`

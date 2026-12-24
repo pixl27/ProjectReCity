@@ -1881,6 +1881,12 @@ class Gen:
                 self.uses_active = True
             elif dst["k"] == "special" and dst["t"] in ("vcc", "vcc_lo"):
                 self.emit(f"OpStore %vcc {r}")
+            elif dst["k"] == "special" and dst["t"] == "vcc_hi":
+                # In wave32 VCC_HI is an ordinary 32-bit scalar data register (s_nor_b32 reads it as a number);
+                # in wave64 it is the upper half of the VCC lane mask.
+                if self.wave64:
+                    self.put_mask(dst, r, "hi")
+                self.emit(f"OpStore %vcc_hi {r}")
             elif dst["k"] == "sgpr":
                 self.mask_dst(dst, r)
             else:
@@ -1939,6 +1945,12 @@ class Gen:
             self.uses_active = True
         elif dst["k"] == "special" and dst["t"] in ("vcc", "vcc_lo"):
             self.emit(f"OpStore %vcc {r}")
+        elif dst["k"] == "special" and dst["t"] == "vcc_hi":
+            # In wave32 VCC_HI is an ordinary 32-bit scalar data register (s_nor_b32 reads it as a number); in
+            # wave64 it is the upper half of the VCC lane mask.
+            if self.wave64:
+                self.put_mask(dst, r, "hi")
+            self.emit(f"OpStore %vcc_hi {r}")
         elif dst["k"] == "sgpr":
             self.mask_dst(dst, r)
         else:
@@ -7508,7 +7520,33 @@ class Gen:
             d, x = a[0], a[1]
             wide_src = op == "s_quadmask_b64"
             wide_dst = op != "s_quadmask_b32"
-            if self.is_mask_op(x) or (d["k"] == "special" and d.get("t", "").startswith(("exec", "vcc"))):
+            mask_dst = d["k"] == "special" and d.get("t", "").startswith(("exec", "vcc"))
+            if mask_dst and op == "s_bitreplicate_b64_b32" and not self.holds_lane_mask(x) and not self.is_mask_op(x):
+                # The 64-bit result y has y[2i] = y[2i+1] = S0[i], so y[j] = S0[j >> 1]. A lane-mask destination
+                # (EXEC, VCC) takes this lane's bit of y; the 32-bit source is scalar data (register or literal).
+                v = self.src_u(x)
+                lane = self.wave_lane()
+                idx, shr, bit = self.tmp(), self.tmp(), self.tmp()
+                self.emit(f"{idx} = OpShiftRightLogical %uint {lane} {self.cu(1)}")
+                self.emit(f"{shr} = OpShiftRightLogical %uint {v} {idx}")
+                self.emit(f"{bit} = OpBitwiseAnd %uint {shr} {self.cu(1)}")
+                on = self.tmp_bool_nz(bit)
+                t = d.get("t", "")
+                if t in ("exec", "exec_lo", "exec_hi"):
+                    self.emit(f"OpStore %active {on}")
+                    self.uses_active = True
+                elif t in ("vcc", "vcc_lo"):
+                    val = self.tmp()
+                    self.emit(f"{val} = OpSelect %uint {on} {self.cu(0xFFFFFFFF)} {self.cu(0)}")
+                    self.emit(f"OpStore %vcc {val}")
+                else:  # vcc_hi: the upper half of a wave64 VCC lane mask, or a wave32 scalar data register
+                    val = self.tmp()
+                    self.emit(f"{val} = OpSelect %uint {on} {self.cu(0xFFFFFFFF)} {self.cu(0)}")
+                    if self.wave64:
+                        self.put_mask(d, val, "hi")
+                    self.emit(f"OpStore %vcc_hi {val}")
+                return
+            if self.is_mask_op(x) or mask_dst:
                 raise Unsupported(op + " on a lane mask")
             if wide_src:
                 lo, hi = self.src64_data(x, op)
