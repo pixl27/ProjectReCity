@@ -9,10 +9,10 @@
 [![CI](https://github.com/pixl27/ProjectReCity/actions/workflows/ci.yml/badge.svg)](https://github.com/pixl27/ProjectReCity/actions/workflows/ci.yml)
 [![No game data](https://github.com/pixl27/ProjectReCity/actions/workflows/no-game-data.yml/badge.svg)](https://github.com/pixl27/ProjectReCity/actions/workflows/no-game-data.yml)
 ![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
-![Latest: 2026.12.24](https://img.shields.io/badge/latest-2026.12.24-brightgreen)
+![Latest: 2026.12.25](https://img.shields.io/badge/latest-2026.12.25-brightgreen)
 
 [Download](#download) · [Tested on](#tested-on) · [Install](#install) · [The launcher](#the-launcher) ·
-[What's new](#whats-new-in-20261224) · [The recompilation](#the-recompilation-toolchain)
+[What's new](#whats-new-in-20261225) · [The recompilation](#the-recompilation-toolchain)
 
 </div>
 
@@ -29,6 +29,12 @@ keeps track of your sessions and screenshots, and updates itself.
 
 ## Built for frame generation
 
+- **Two engines.** larp, which translates every graphics call of the console, or
+  [Hustler](https://git.gtahub.st/pixl27/CoinTosser), CoinTosser's renderer written for the PC with ReCity's frame
+  generator, Reflex and pacing inside: about 29.5 game fps driving against 22.5 for larp.
+- **ReCity's own frame generator (MVFG)**, 2x to 4x on any DirectX 12 card: its pictures keep 75-99 % of the
+  game's detail when driving (XeSS-FG 53-79 %), no flickering shadow under the car, and 1.5 ms of card per game
+  picture at 3x (XeSS-FG 2.05 ms). Pictures are shown on the game's own clock.
 - **DLSS and XeSS frame generation on RTX 20/30 cards**, 2x to 4x, and FSR frame generation on any card.
   *Auto* picks 4x when the game drops under ~20 fps and 3x above ~24.5; switching between them caused no hitch
   that could be measured.
@@ -51,7 +57,7 @@ Every figure here was measured on one PC. Your results depend on your hardware.
 | GPU | NVIDIA RTX 3060 Ti (8 GB) |
 | RAM | 16 GB |
 | Display | 1080p, 100 Hz, VSync off |
-| Settings | DLSS Quality, XeSS frame generation (Auto), Reflex Boost, streaming memory 3000 MB |
+| Settings | DLSS Quality, XeSS frame generation (Auto), Reflex Boost, streaming memory 3000 MB; the rows of 25/12 with DLSS preset M, ReCity's generator and 3500 MB |
 
 | Measure | Result |
 |---|---|
@@ -62,17 +68,38 @@ Every figure here was measured on one PC. Your results depend on your hardware.
 | Camera lag when turning, with Frame Warp | about 47 % less, no measurable fps loss |
 | Frames of 60 ms or more while travelling fast | 12 and 18 → none (two alternated pairs of runs); 99th percentile 17.9 → 15.8 ms |
 | Freeze when the world appears | 0.85 s → 0.35 s on average, no white flash |
+| Game frame rate driving, no frame generation | larp ~22.5 fps, Hustler ~29.5 fps |
+| Hustler on foot in the street, ReCity's generator | 33-37 game fps, about 108 pictures shown per second |
+| Profile-guided build (larp), standing and on foot | 24.8 → 26.0 game fps (+4.6 %), driving level |
+| Generated pictures within 3 ms of the game's step (ReCity's generator) | 64-72 % → 89-93 %, for 4-6 ms more delay |
 
 Frame generation makes the game smooth and responsive for its base frame rate, but that base is still the limit:
-on this hardware the game does not reach a native 30 fps.
+with larp the game does not reach a native 30 fps on this hardware; with Hustler it is close to it when driving
+and above it on foot.
 
 ## Download
 
-**[ReCity 2026.12.24](https://github.com/pixl27/ProjectReCity/releases/latest)**: get
-`ReCity-2026.12.24-windows.zip` from this repository's Releases, or from
+**[ReCity 2026.12.25](https://github.com/pixl27/ProjectReCity/releases/latest)**: get
+`ReCity-2026.12.25-windows.zip` from this repository's Releases, or from
 [pixl27/recity](https://github.com/pixl27/recity/releases) (mirror:
 [git.gtahub.st/pixl27/recity](https://git.gtahub.st/pixl27/recity/releases), in three parts). Each release lists the
 SHA-256 of its zip and of `larp\ReCityGame.exe`.
+
+## What's new in 2026.12.25
+
+- **Hustler as a second engine**, chosen in the launcher (Settings › Performance › *Engine*). ReCity's frame
+  generator, Reflex and pacing are ported into it, and its stutter of every session is fixed (NVIDIA's shader
+  cache was turned off: worst gap when driving 70-1,294 ms → 21-82 ms). Hustler is not in the zip: get the
+  `recity` branch of [pixl27/CoinTosser](https://git.gtahub.st/pixl27/CoinTosser), put it in `hustler\` next to
+  `ReCity.exe` and run its `PLAY.cmd` once (about 20 minutes: it makes its programs from your copy).
+- **ReCity's own frame generator**, *larp* in the launcher: sharper when driving, the shadow under the car no
+  longer flickers (ground blocks in the wrong light 4.9 % → 0.3 %).
+- **Faster build** (profile-guided) of larp: +4.6 % standing and on foot.
+- **DLSS model** in the launcher: *Sharp* (preset M, the default), *Fast* (K) or Ray Reconstruction. One standing
+  scene: RR 26.2, M 27.8, K 29.3 game fps.
+- **Motion blur switch**, **120 fps cap** and a **3500 MB streaming budget** in the launcher.
+
+Not checked yet: a long session with these settings.
 
 ## What's new in 2026.12.24
 
@@ -127,6 +154,7 @@ Folders created next to the launcher: `data\` (saves, `settings.ini`), `cache\`,
 - Tuned and tested on NVIDIA; AMD is untested.
 - Frame Warp's margin assumes a 16:9 screen.
 - The frame-generation proxy (`dlssg_sm86`) and the weather mod are third-party; StreetLaw is experimental.
+- Hustler is set up from its own repository, and its keys are its own (`bin\bindings.ini`).
 
 Feedback and logs are welcome, especially from other graphics cards.
 
@@ -180,7 +208,8 @@ Built on:
 
 - **ReCity**: a fork of [LarpCity](https://github.com/larpcity/larp), with code adapted from vodka
   (`skuza-oss/vodka`) and [larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better)
-  (GPL-3.0-or-later).
+  (GPL-3.0-or-later). The Hustler engine it can start is CoinTosser's (GPL-3.0-or-later); ReCity's changes to it
+  are in [pixl27/CoinTosser](https://git.gtahub.st/pixl27/CoinTosser).
 - **The recompilation toolchain**: derived from Leonida (GPL-3.0-or-later), modified since 2026-11-22;
   [CHANGELOG.md](CHANGELOG.md) lists the changes. Leonida's history up to `2d53a80` is merged here (it is `8678255`
   here: a Microsoft SDK cache committed by mistake was removed from the history), taken from
