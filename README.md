@@ -9,10 +9,10 @@
 [![CI](https://github.com/pixl27/ProjectReCity/actions/workflows/ci.yml/badge.svg)](https://github.com/pixl27/ProjectReCity/actions/workflows/ci.yml)
 [![No game data](https://github.com/pixl27/ProjectReCity/actions/workflows/no-game-data.yml/badge.svg)](https://github.com/pixl27/ProjectReCity/actions/workflows/no-game-data.yml)
 ![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
-![Latest: 2026.12.25](https://img.shields.io/badge/latest-2026.12.25-brightgreen)
+![Latest: 2026.12.25.2](https://img.shields.io/badge/latest-2026.12.25.2-brightgreen)
 
 [Download](#download) · [Tested on](#tested-on) · [Install](#install) · [The launcher](#the-launcher) ·
-[What's new](#whats-new-in-20261225) · [The recompilation](#the-recompilation-toolchain)
+[What's new](#whats-new-in-202612252) · [The recompilation](#the-recompilation-toolchain)
 
 </div>
 
@@ -79,11 +79,19 @@ and above it on foot.
 
 ## Download
 
-**[ReCity 2026.12.25](https://github.com/pixl27/ProjectReCity/releases/latest)**: get
-`ReCity-2026.12.25-windows.zip` from this repository's Releases, or from
+**[ReCity 2026.12.25.2](https://github.com/pixl27/ProjectReCity/releases/latest)**: get
+`ReCity-2026.12.25.2-windows.zip` from this repository's Releases, or from
 [pixl27/recity](https://github.com/pixl27/recity/releases) (mirror:
 [git.gtahub.st/pixl27/recity](https://git.gtahub.st/pixl27/recity/releases), in three parts). Each release lists the
 SHA-256 of its zip and of `larp\ReCityGame.exe`.
+
+## What's new in 2026.12.25.2
+
+- **Hustler in the zip, and the default engine.** Its tools are in `hustler\bin` (built from
+  [CoinTosser's `main`](https://git.gtahub.st/pixl27/CoinTosser)). At the first Play the launcher prepares it from
+  your own copy of the game, once: the game's PC program, then its graphics programs (about 11 minutes on a
+  Ryzen 5 5500, progress in the status line). No `PLAY.cmd`, nothing to download: the Microsoft and NVIDIA files
+  come from the `larp\` folder. larp stays in *Settings › Engine*.
 
 ## What's new in 2026.12.25
 
@@ -154,7 +162,8 @@ Folders created next to the launcher: `data\` (saves, `settings.ini`), `cache\`,
 - Tuned and tested on NVIDIA; AMD is untested.
 - Frame Warp's margin assumes a 16:9 screen.
 - The frame-generation proxy (`dlssg_sm86`) and the weather mod are third-party; StreetLaw is experimental.
-- Hustler is set up from its own repository, and its keys are its own (`bin\bindings.ini`).
+- Hustler needs Microsoft's [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe), and its keys are
+  its own (`hustler\bin\bindings.ini`, F10 › Controls in the game).
 
 Feedback and logs are welcome, especially from other graphics cards.
 
