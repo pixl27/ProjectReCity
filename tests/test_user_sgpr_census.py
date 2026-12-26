@@ -121,8 +121,9 @@ def test_json_report_refuses_to_overwrite_index(tmp_path, capsys, output_kind):
         output = tmp_path / "INDEX.JSON"
 
     probe = mock.Mock(return_value=True)
-    # same_report_path resolves each path once and calls the private helpers after that; the folding-volume
-    # probe is _same_resolved_name (the same mock as tests/test_psin_names.py).
+    # same_report_path resolves each path once and calls the private helpers after that, so the folding-volume
+    # probe is _same_resolved_name here (tests/test_psin_names.py mocks the public same_name_on_folding_volume
+    # wrapper, which same_report_path does not go through).
     ctx = (mock.patch.object(report_paths, "_same_resolved_name", probe)
            if output_kind == "folding-volume-case" else contextlib.nullcontext())
     with ctx, (mock.patch.object(os.path, "samefile", side_effect=OSError("not same"))
