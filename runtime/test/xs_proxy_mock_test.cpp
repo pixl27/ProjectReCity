@@ -92,6 +92,8 @@ struct Mock {
     unsigned calls[kMockSlots];
     std::uint64_t args[kMockSlots][5];
     std::uint64_t array[kMockSlots][4];  // device: the first entries of the array argument, as received
+    D3D12_RESOURCE_DESC grai_desc{};     // device slot 25: the description GetResourceAllocationInfo received
+    bool grai_seen = false;
 };
 
 Mock g_pool[256];
@@ -263,6 +265,22 @@ HRESULT WINAPI mock_create_command_list(Mock* self, std::uint64_t node_mask, std
     return mock_query(child, riid, out);
 }
 
+// PC ID3D12Device::GetResourceAllocationInfo (slot 25) returns a struct through its first argument; record the
+// description the proxy passes and fill the result.
+void* WINAPI mock_get_resource_allocation_info(Mock* self, void* ret, UINT visible_mask, UINT count,
+                                                const D3D12_RESOURCE_DESC* descs) {
+    ++self->calls[25];
+    const std::uint64_t words[] = {reinterpret_cast<std::uint64_t>(ret), visible_mask, count,
+                                   reinterpret_cast<std::uint64_t>(descs), 0};
+    std::memcpy(self->args[25], words, sizeof(words));
+    if (count && descs) {
+        self->grai_desc = descs[0];
+        self->grai_seen = true;
+    }
+    if (ret) *static_cast<D3D12_RESOURCE_ALLOCATION_INFO*>(ret) = {0x10000, 0x10000};
+    return ret;
+}
+
 template <std::size_t... I>
 void fill_mock_vtable(void** vtable, std::index_sequence<I...>) {
     ((vtable[I] = reinterpret_cast<void*>(&mock_slot<static_cast<unsigned>(I)>)), ...);
@@ -273,6 +291,7 @@ void** mock_vtable() {
     static const bool filled = [] {
         fill_mock_vtable(table, std::make_index_sequence<kMockSlots>{});
         table[12] = reinterpret_cast<void*>(&mock_create_command_list);
+        table[25] = reinterpret_cast<void*>(&mock_get_resource_allocation_info);
         return true;
     }();
     (void)filled;
@@ -1239,17 +1258,76 @@ int check_console_command_list() {
     return 0;
 }
 
+// ---- Console device slots 25 and 74: allocation descriptions and mapped-range registration ----
+
+int check_console_allocation_and_range_slots() {
+    Mock* mock = nullptr;
+    void* device = make_device(mock, 11, true);
+    EXPECT(device);
+    xs::reset_device_proxy_stats();
+
+    // Slot 74 is a console-only mapped-range registration: the title passes (address, pages, out) right after
+    // reserving the streaming pool. The PC slot 74 is ShaderCacheControl and refuses those arguments, so the proxy
+    // answers S_OK without forwarding.
+    std::uint64_t out = 0;
+    EXPECT(hr_of(raw(device, 74, 0x140000000ull, 0x185c0, word(&out))) == S_OK);
+    EXPECT(mock->calls[74] == 0 && xs::device_slot_hits(74) == 1);
+    EXPECT(xs::device_slot_overridden(74));
+
+    // Slot 25 GetResourceAllocationInfo: the console description has Xbox flag bits above the PC ones, an Xbox
+    // layout word and can set depth-stencil and unordered access together. The PC device receives a sanitized copy.
+    using GraiFn = void* (WINAPI*)(void*, void*, UINT, UINT, const D3D12_RESOURCE_DESC*);
+    void* const* const vtable = *reinterpret_cast<void* const* const*>(device);
+    D3D12_RESOURCE_ALLOCATION_INFO info{};
+    D3D12_RESOURCE_DESC depth{};
+    depth.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    depth.Width = 256;
+    depth.Height = 256;
+    depth.DepthOrArraySize = 1;
+    depth.MipLevels = 1;
+    depth.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+    depth.SampleDesc.Count = 1;
+    depth.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x102);
+    depth.Flags = static_cast<D3D12_RESOURCE_FLAGS>(0x80300006);
+    EXPECT(reinterpret_cast<GraiFn>(vtable[25])(&info, device, 1, 1, &depth) == &info);
+    EXPECT(info.SizeInBytes == 0x10000 && mock->calls[25] == 1 && mock->grai_seen);
+    EXPECT(static_cast<std::uint32_t>(mock->grai_desc.Flags) == 0x2);
+    EXPECT(mock->grai_desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN);
+    EXPECT(mock->grai_desc.Width == 256 && mock->grai_desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS);
+
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = 0x20000;
+    buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100);
+    buffer.Flags = static_cast<D3D12_RESOURCE_FLAGS>(0x80200005);
+    EXPECT(reinterpret_cast<GraiFn>(vtable[25])(&info, device, 1, 1, &buffer) == &info);
+    EXPECT(mock->calls[25] == 2 && mock->grai_seen);
+    EXPECT(static_cast<std::uint32_t>(mock->grai_desc.Flags) == 0x5);
+    EXPECT(mock->grai_desc.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR);
+    EXPECT(mock->grai_desc.Width == 0x20000);
+    EXPECT(xs::device_slot_overridden(25));
+
+    EXPECT(release(device) == 0 && mock->refs == 0);
+    std::printf("%s: console slots 25 and 74 sanitize the allocation description and register the mapped range\n",
+                g_label);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     no_dialogs();
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 2) {
         if (std::strcmp(argv[1], "--env-slots") == 0) return run_env_slots(true);
         if (std::strcmp(argv[1], "--env-slots-invalid") == 0) return run_env_slots(false);
+        if (std::strcmp(argv[1], "--console-allocation-range") == 0) return check_console_allocation_and_range_slots();
         return run_fault_mode(argv[1]);
     }
     if (argc != 1) return 2;
     if (check_tail(true) || check_levels() || check_fence1() || check_create_failures() || check_open_shared() ||
-        check_alloc_failures() || check_allocators() || check_xbox_slots() || check_console_command_list())
+        check_alloc_failures() || check_allocators() || check_xbox_slots() || check_console_allocation_and_range_slots() ||
+        check_console_command_list())
         return 1;
     std::printf("xs_proxy_mock_test: PASS (%d allocations refused on purpose)\n", g_failed_news);
     return 0;
