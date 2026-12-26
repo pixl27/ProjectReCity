@@ -189,11 +189,6 @@ behave the same. The call shapes and the reasoning
 are at the top of the file; `xg_xs_test` covers them and `gfx10_tiling_test` covers the tiled layout model. The
 table above was measured before this shim and still lists these two as unimplemented; they are served now.
 
-The `chad.dll` and `xapu.dll` imports are served by `runtime/shims/xapu_chad.cpp` as no-ops: `XDspConnect*` and
-`XDspActivate` return 0 (success), `XDspSubmitCommand` accepts and drops commands, `XApuConnect` hands out three
-opaque zeroed handles, commands are accepted, and the result queue reports count 0 (`XApuGetResultCount`);
-`xapu_chad_test` covers the ten exports through the registry.
-
 Only two of these DLLs have a shim in the repository (`xmem.dll` and `d3d12_xs.dll`), and they are not complete:
 they hold 8 of the 30 unimplemented imports. The other 22 are in five DLLs (`xg_xs.dll`, `XCRDAPI.dll`, `chad.dll`,
 `xapu.dll`, `AcpHal.dll`) with no shim at all.

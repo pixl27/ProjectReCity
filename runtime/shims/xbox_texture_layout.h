@@ -78,9 +78,10 @@ struct SubresourceLayout {
     std::uint64_t size = 0;            // slice_pitch * depth
 };
 
-// Full mip chain length of a 1D or 2D description of this size, as slot 8 resolved a zero MipLevels.
-inline std::uint32_t full_mips(std::uint64_t width, std::uint64_t height) {
+// Full mip chain length of a 1D, 2D or 3D description of this size, as slot 8 resolved a zero MipLevels.
+inline std::uint32_t full_mips(std::uint64_t width, std::uint64_t height, std::uint64_t depth = 1) {
     std::uint64_t m = width > height ? width : height;
+    if (depth > m) m = depth;
     std::uint32_t count = 0;
     do {
         ++count;
@@ -110,7 +111,7 @@ inline bool make_linear_texture(std::uint32_t dimension, std::uint64_t width, st
     out.volume = dimension == 4;
     out.layers = out.volume ? 1u : depth_or_array;
     out.depth = out.volume ? depth_or_array : 1u;
-    out.mips = mip_levels ? mip_levels : full_mips(width, height);
+    out.mips = mip_levels ? mip_levels : full_mips(width, height, out.volume ? out.depth : 1);
 
     const auto mip_extent = [&](std::uint32_t mip) {
         const std::uint64_t w = (width >> mip) ? (width >> mip) : 1;

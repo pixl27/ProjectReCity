@@ -242,6 +242,46 @@ int check_texture_layouts() {
         CHECK(t.subresources.size() == 1 && t.subresources[0].width == 4 && t.subresources[0].height == 1 &&
               t.subresources[0].start == 0);
     }
+    // Thick 3D with more than one depth slab (corpus #575 of docs/textures_arrays.md): 32x32x32 RGBA16F (8-byte
+    // elements), 1 mip, SW_4KB_S. The 8x8x8 blocks cover four slabs; the single subresource reports all 4 tiles of
+    // the 262144-byte volume, not one slab.
+    {
+        layout::TiledTextureLayout l;
+        CHECK(layout::tiled_texture_layout(MakeDesc(4, 32, 32, 32, 1, 8, 1, 5), l));
+        CHECK(l.slices == 4 && l.slice_size == 65536 && l.size == 262144);
+        layout::TiledResourceTiling t;
+        CHECK(layout::tiled_resource_tiling(l, t));
+        CHECK(t.total_tiles == 4 && t.shape[0] == 0 && t.shape[1] == 0 && t.shape[2] == 0);
+        CHECK(t.subresources.size() == 1 && t.subresources[0].width == 4 && t.subresources[0].height == 1 &&
+              t.subresources[0].depth == 1 && t.subresources[0].start == 0);
+    }
+    // Thick 3D 64 KiB blocks across two slabs: 128x128x32 RGBA8, 1 mip, SW_64KB_D: 32 tiles in a 4x4x2 shape (the
+    // 32x32x16 block is one 64 KiB tile).
+    {
+        layout::TiledTextureLayout l;
+        CHECK(layout::tiled_texture_layout(MakeDesc(4, 128, 128, 32, 1, 4, 1, 10), l));
+        CHECK(l.slices == 2 && l.slice_size == 1048576 && l.size == 2097152);
+        layout::TiledResourceTiling t;
+        CHECK(layout::tiled_resource_tiling(l, t));
+        CHECK(t.total_tiles == 32 && t.shape[0] == 32 && t.shape[1] == 32 && t.shape[2] == 16);
+        CHECK(t.subresources.size() == 1 && t.subresources[0].width == 4 && t.subresources[0].height == 4 &&
+              t.subresources[0].depth == 2 && t.subresources[0].start == 0);
+    }
+    // A multi-mip thick layout spanning several slabs is refused by the tiling report until the slab mapping is
+    // modelled; the layout itself still resolves.
+    {
+        layout::TiledTextureLayout l;
+        CHECK(layout::tiled_texture_layout(MakeDesc(4, 32, 32, 32, 2, 8, 1, 5), l));
+        layout::TiledResourceTiling t;
+        CHECK(!layout::tiled_resource_tiling(l, t));
+    }
+    // A deep 3D volume: depth counts toward the mip chain length, so 16x16x128 accepts 8 mips (the width/height
+    // chain alone would stop at 5).
+    {
+        layout::TiledTextureLayout l;
+        CHECK(layout::tiled_texture_layout(MakeDesc(4, 16, 16, 128, 8, 4, 1, 10), l));
+        CHECK(l.mips == 8 && l.slices == 8);
+    }
     // Refusals: unmodelled swizzle, 12-byte format, dimension, 1D height, 3D 256B, mip count, block size, and an
     // empty layout for the tiling report.
     {

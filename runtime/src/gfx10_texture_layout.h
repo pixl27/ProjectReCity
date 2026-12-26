@@ -105,7 +105,9 @@ inline bool tiled_texture_layout(const TiledLayoutDesc& desc, TiledTextureLayout
     if (desc.width == 0 || desc.width > 0xffffffffull || desc.height == 0 || desc.depth_or_array == 0) return false;
     if (desc.dimension == 2 && desc.height != 1) return false;
     if (desc.dimension == 4 && desc.swizzle == 2) return false;  // 256B modes tile 1D and 2D only
-    const std::uint64_t largest = desc.width > desc.height ? desc.width : desc.height;
+    const std::uint64_t largest =
+        std::max(std::max(desc.width, std::uint64_t{desc.height}),
+                 desc.dimension == 4 ? std::uint64_t{desc.depth_or_array} : std::uint64_t{0});
     const std::uint32_t levels = std::bit_width(largest);
     if (desc.mips == 0 || desc.mips > tiled_max_mips || desc.mips > levels) return false;
 
@@ -257,7 +259,9 @@ struct TiledResourceTiling {
 };
 
 // The console's GetResourceTiling answer for a tiled layout: 64 KiB tiles, mips smallest first within a slice,
-// the packed tail at tile 0. False only when the layout or a count overflows the reported fields.
+// the packed tail at tile 0. False when the layout or a count overflows the reported fields, and for a multi-mip
+// thick 3D layout spanning several depth slabs (its mip chain is split across slabs, a mapping not modelled yet).
+// A single-mip thick 3D layout across slabs is reported as the whole resource's tiles.
 inline bool tiled_resource_tiling(const TiledTextureLayout& layout, TiledResourceTiling& out) {
     out = {};
     const std::uint32_t mips = layout.mips;
@@ -265,13 +269,15 @@ inline bool tiled_resource_tiling(const TiledTextureLayout& layout, TiledResourc
     if (!layout.element_bytes || !layout.mips || !layout.slices || layout.standard_mips.size() < standard)
         return false;
     if (!layout.block[0] || !layout.block[1] || !layout.block[2]) return false;
+    if (layout.thick && layout.slices > 1 && mips > 1) return false;  // multi-slab thick mips not modelled
     const std::uint32_t slices = layout.thick ? 1u : layout.slices;  // a 3D volume is one subresource per mip
+    const std::uint64_t slice_bytes = layout.thick ? layout.size : layout.slice_size;
     const bool tile_blocks =
         std::uint64_t(layout.block[0]) * layout.block[1] * layout.block[2] * layout.element_bytes ==
         tiled_tile_bytes;
     const auto div_up = [](std::uint64_t value, std::uint64_t by) { return value ? 1 + (value - 1) / by : 0; };
     const std::uint64_t tail_bytes =
-        standard == mips ? 0 : (standard == 0 ? layout.slice_size : layout.standard_mips[standard - 1].offset);
+        standard == mips ? 0 : (standard == 0 ? slice_bytes : layout.standard_mips[standard - 1].offset);
     const std::uint64_t total = div_up(layout.size, tiled_tile_bytes);
     const std::uint64_t packed_tiles = div_up(tail_bytes, tiled_tile_bytes);
     if (total > 0xffffffffull || packed_tiles > 0xffffffffull) return false;
@@ -300,10 +306,9 @@ inline bool tiled_resource_tiling(const TiledTextureLayout& layout, TiledResourc
                 continue;
             }
             const TiledMipLayout& mm = layout.standard_mips[mip];
-            const std::uint64_t end = mip == 0 ? layout.slice_size : layout.standard_mips[mip - 1].offset;
-            if (end < mm.offset || layout.slice_size > 0xffffffffull * std::uint64_t{tiled_tile_bytes})
-                return false;
-            const std::uint64_t start = std::uint64_t(slice) * layout.slice_size + mm.offset;
+            const std::uint64_t end = mip == 0 ? slice_bytes : layout.standard_mips[mip - 1].offset;
+            if (end < mm.offset || slice_bytes > 0xffffffffull * std::uint64_t{tiled_tile_bytes}) return false;
+            const std::uint64_t start = std::uint64_t(slice) * slice_bytes + mm.offset;
             const std::uint64_t start_tile = start / tiled_tile_bytes;
             const std::uint64_t tiles = div_up(end - mm.offset, tiled_tile_bytes);
             if (start_tile > 0xffffffffull || tiles > 0xffffffffull) return false;

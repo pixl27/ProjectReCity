@@ -18,17 +18,17 @@
 //   helper leaves the description's swizzle field 0 when it calls XG because it could not choose a tiled mode, and
 //   the layer's own textures are not expected to be console-tiled. The HRESULT is only passed back up (the title's
 //   helper caller at game+0x4eccca2 returns it and no caller branches on it).
-// - XGCreateTextureComputer answers S_OK with a computer carrying a zeroed linear-layout description model
-//   (xbox_texture_layout.h); the two checking callers (slot 2 GetResourceLayout) and the two ignoring the HRESULT
+// - XGCreateTextureComputer answers S_OK with a computer that keeps the caller's 56-byte description and resolves it
+//   with xbox_texture_layout.h; the two checking callers (slot 2 GetResourceLayout) and the two ignoring the HRESULT
 //   (slots 8 and 10) all get a usable object.
 // - Slot 8 copies a subresource of a linear-layout texture (`Layout` 0x100, the Xbox linear layout the suggestion
-//   above returns; the title's texture uploads use only these): the destination offset is the sum of the linear
-//   subresource sizes in D3D12 order (mip + layer * mipLevels; a volume has one layer and its depth slices are inside
-//   a subresource), with tightly packed rows (width * bytes per texel). The source pointer, row pitch and byte count
-//   the caller passes are copied contiguously. A non-linear layout, unknown format or out-of-range subresource is
-//   refused (E_NOTIMPL / E_INVALIDARG) without writing. Slot 2 fills the measured 0x1b38-byte resource layout
-//   (header, one plane, fifteen mip entries: 256-byte rows, 512-aligned subresources, 64 KiB total). Slots 3-6 and
-//   9 also read the linear layout.
+//   above returns; the title's texture uploads use only these): the destination is the subresource's offset in that
+//   layout (D3D12 order, mip + layer * mipLevels; a volume has one layer and its depth slices are inside a
+//   subresource), with rows padded to 256 bytes and subresources 512-byte aligned as xbox_texture_layout.h models.
+//   Each source row is copied with the source row pitch, at most the layout's padded row. A non-linear layout,
+//   unknown format or out-of-range subresource is refused (E_NOTIMPL / E_INVALIDARG) without writing. Slot 2 fills
+//   the measured 0x1b38-byte resource layout (header, one plane, fifteen mip entries: 256-byte rows, 512-aligned
+//   subresources, 64 KiB total). Slots 3-6 and 9 also read the linear layout.
 // - Slot 10 (GetResourceTiling, in the D3D12 device method's shape with the computer standing in for the
 //   resource) reports the console tiling: the linear layout (0x100 or unset) answers from the shared
 //   resource_tiling.h model, and the console tiled layouts (0x102 SW_256B_D, 0x105 SW_4KB_S, 0x10a SW_64KB_D) answer
@@ -224,7 +224,7 @@ std::uint64_t __stdcall computer_slot6(void* self, std::uint32_t plane, std::uin
                                        std::uint32_t y, std::uint32_t z_or_slice, std::uint32_t /*sample*/,
                                        std::uint32_t* bit_offset) {
     if (bit_offset) *bit_offset = 0;
-    if (!self || plane != 0 || z_or_slice > 0xffffffffu) return 0;
+    if (!self || plane != 0) return 0;
     rt::xbox_texture::LinearTexture texture;
     if (!resolve_linear(static_cast<Computer*>(self)->desc, texture)) return 0;
     if (mip >= texture.mips) return 0;
@@ -313,6 +313,17 @@ HRESULT __stdcall computer_slot9(void* self, void* dst, std::uint32_t plane, std
     return S_OK;
 }
 
+// D3D12_PACKED_MIP_INFO: two UINT8 fields, then the packed tile count and the start tile index (12 bytes); the
+// caller's structure is 12 bytes, so the two fields must not be written as 32-bit words.
+struct PackedMipInfo {
+    std::uint8_t standard_mips;
+    std::uint8_t packed_mips;
+    std::uint8_t reserved[2];
+    std::uint32_t packed_tiles;
+    std::uint32_t packed_start;
+};
+static_assert(sizeof(PackedMipInfo) == 12, "D3D12_PACKED_MIP_INFO is 12 bytes");
+
 // Slot 10: GetResourceTiling, in the D3D12 device method's shape with the computer standing in for the resource:
 // (pNumTilesForEntireResource, pPackedMipDesc, pStandardTileShape, pNumSubresourceTilings, FirstSubresourceTilingToGet,
 // pSubresourceTilings). The tile counts and order for the linear layout (0x100 or unset) come from
@@ -358,9 +369,10 @@ HRESULT __stdcall computer_slot10(void* self, std::uint32_t* num_tiles, void* pa
     }
     if (num_tiles) *num_tiles = tiling.total_tiles;
     if (packed_mip_desc) {
-        std::uint32_t fields[4] = {tiling.standard_mips, tiling.packed_mips, tiling.packed_tiles,
-                                   tiling.packed_start};
-        std::memcpy(packed_mip_desc, fields, sizeof(fields));
+        const PackedMipInfo info{static_cast<std::uint8_t>(tiling.standard_mips),
+                                 static_cast<std::uint8_t>(tiling.packed_mips), {}, tiling.packed_tiles,
+                                 tiling.packed_start};
+        std::memcpy(packed_mip_desc, &info, sizeof(info));
     }
     if (standard_tile_shape) {
         std::uint32_t shape[3] = {tiling.shape.width, tiling.shape.height, tiling.shape.depth};

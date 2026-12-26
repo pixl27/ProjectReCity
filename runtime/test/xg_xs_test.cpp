@@ -2,9 +2,9 @@
 //
 // Both exports are resolved through rt::shims::find, so this is the table the runtime installs. The checks:
 // XGSuggestSwizzleMode recommends the linear mode (0x100) and refuses a null out pointer; XGCreateTextureComputer
-// still returns E_NOTIMPL and hands out a computer (two measured callers use it without checking the HRESULT), and
-// the computer's slots called at the measured sites (1, 2, 8, 10) return without writing what their arguments point
-// to.
+// answers S_OK and hands out a computer that keeps the 56-byte description; slots 2-6 and 8-10 model the linear
+// layout, the host write hook and slot 10's D3D12/console tiling answers, and unmodelled descriptions are refused
+// without writing.
 #include <windows.h>
 
 #include <cstdint>
@@ -258,6 +258,29 @@ int main() {
                   1 * 4 + 2 * 256 + 1 * 1024,
               "slot 6: a volume's z slice adds z * slice pitch");
     }
+    // A 3D texture with MipLevels 0 resolves to the full chain, depth included: 4x4x8 RGBA8 -> 4 mips; mip 3 is
+    // 256 bytes at offset 10752 (mips 0..2 occupy 8192 + 2048 + 512 at 512-aligned offsets).
+    uint8_t volume_zero_mips[0x38] = {};
+    const uint16_t depth8_16 = 8, mips0_16 = 0;
+    std::memcpy(volume_zero_mips + 0, &dim3d, 4);
+    std::memcpy(volume_zero_mips + 16, &width, 8);
+    std::memcpy(volume_zero_mips + 24, &height4, 4);
+    std::memcpy(volume_zero_mips + 28, &depth8_16, 2);
+    std::memcpy(volume_zero_mips + 30, &mips0_16, 2);
+    std::memcpy(volume_zero_mips + 32, &format, 4);
+    std::memcpy(volume_zero_mips + 44, &tex_layout, 4);
+    void* zero_mips_computer = nullptr;
+    check(create(volume_zero_mips, &zero_mips_computer) == S_OK && zero_mips_computer != nullptr,
+          "a zero-mip 3D description gets a computer");
+    if (zero_mips_computer) {
+        const auto* zero_mips_vtable = *static_cast<void* const* const*>(zero_mips_computer);
+        std::memset(layout, 0xcd, sizeof(layout));
+        const std::size_t m3 = 0x50 + 3 * 0x70;
+        check(reinterpret_cast<Slot2Fn>(zero_mips_vtable[2])(zero_mips_computer, layout) == S_OK &&
+                  rd64(0x00) == 65536 && rd32(0x10) == 4 && rd32(0x14) == 1 && rd64(m3 + 0x00) == 256 &&
+                  rd64(m3 + 0x08) == 10752 && rd32(m3 + 0x2c) == 1,
+              "slot 2: a volume's zero MipLevels resolves to the full chain including depth (4 mips, mip 3 at 10752)");
+    }
     rt::xg_xs::set_host_write_hook(nullptr);
     std::memset(linear_dst, 0xcd, sizeof(linear_dst));
     // A non-linear layout (0x102, the helper's tiled case): slot 8 still models only the linear layout.
@@ -278,6 +301,8 @@ int main() {
     }
 
     // Slot 10: GetResourceTiling (D3D12 shapes: 12-byte packed desc, 12-byte tile shape, 12-byte subresource tilings).
+    // The packed desc sits in a 16-byte buffer whose last 4 bytes are a canary: the call must write only the 12-byte
+    // D3D12_PACKED_MIP_INFO (UINT8 standard, UINT8 packed, then UINT32 packed tiles and start).
     {
         // Recreate the linear description in the shared computer before asking for its tiling.
         void* tiling_computer = nullptr;
@@ -299,9 +324,10 @@ int main() {
                   "slot 10 returns S_OK for the linear description");
             // 4x2 RGBA8, two slices, two mips: both mips are packed (one tile per slice), total 2 tiles, tile shape
             // 128x128x1 texels, two subresource tilings per slice with D3D12_PACKED_TILE.
-            check(num_tiles == 2 && rd(packed_desc, 0, 4) == 0 && rd(packed_desc, 4, 4) == 2 &&
-                      rd(packed_desc, 8, 4) == 1 && rd(packed_desc, 12, 4) == 0,
-                  "slot 10 packed mip info: 0 standard, 2 packed, 1 packed tile, start 0");
+            check(num_tiles == 2 && rd(packed_desc, 0, 1) == 0 && rd(packed_desc, 1, 1) == 2 &&
+                      rd(packed_desc, 4, 4) == 1 && rd(packed_desc, 8, 4) == 0 &&
+                      all_bytes(packed_desc + 12, 4, 0xcd),
+                  "slot 10 packed mip info: 0 standard, 2 packed, 1 packed tile, start 0, 4-byte canary untouched");
             check(rd(tile_shape, 0, 4) == 128 && rd(tile_shape, 4, 4) == 128 && rd(tile_shape, 8, 4) == 1,
                   "slot 10 standard tile shape is 128x128x1 for 32-bit texels");
             check(tilings_count == 4 && rd(tilings, 0, 4) == 0 && rd(tilings, 4, 2) == 0 && rd(tilings, 6, 2) == 0 &&
@@ -360,9 +386,10 @@ int main() {
             check(reinterpret_cast<Slot10Fn>(v[10])(c64, &num_tiles, packed_desc, tile_shape, &count, 0, entries) ==
                       S_OK,
                   "slot 10 returns S_OK for a 64KB_D description");
-            check(num_tiles == 22 && rd(packed_desc, 0, 4) == 3 && rd(packed_desc, 4, 4) == 6 &&
-                      rd(packed_desc, 8, 4) == 1 && rd(packed_desc, 12, 4) == 0,
-                  "slot 10 64KB_D: 22 tiles, 3 standard / 6 packed mips, 1 packed tile at 0");
+            check(num_tiles == 22 && rd(packed_desc, 0, 1) == 3 && rd(packed_desc, 1, 1) == 6 &&
+                      rd(packed_desc, 4, 4) == 1 && rd(packed_desc, 8, 4) == 0 &&
+                      all_bytes(packed_desc + 12, 4, 0xcd),
+                  "slot 10 64KB_D: 22 tiles, 3 standard / 6 packed mips, 1 packed tile at 0, canary untouched");
             check(rd(tile_shape, 0, 4) == 256 && rd(tile_shape, 4, 4) == 256 && rd(tile_shape, 8, 4) == 1,
                   "slot 10 64KB_D: standard tile shape is 256x256x1 texels for 16-byte blocks");
             check(count == 9 && rd(entries, 0, 4) == 4 && rd(entries, 4, 2) == 4 && rd(entries, 6, 2) == 1 &&
@@ -385,13 +412,16 @@ int main() {
             const auto* v = *static_cast<void* const* const*>(carray);
             std::uint32_t num_tiles = 999, count = 320;
             std::uint8_t packed_desc[16], tile_shape[12], entries[320 * 12];
+            std::memset(packed_desc, 0xcd, sizeof(packed_desc));
+            std::memset(tile_shape, 0xcd, sizeof(tile_shape));
             std::memset(entries, 0xcd, sizeof(entries));
             check(reinterpret_cast<Slot10Fn>(v[10])(carray, &num_tiles, packed_desc, tile_shape, &count, 0, entries) ==
                       S_OK && num_tiles == 192 && count == 320,
                   "slot 10 64KB_D array: S_OK, 192 tiles, 320 subresource tilings");
-            check(rd(packed_desc, 0, 4) == 2 && rd(packed_desc, 4, 4) == 8 && rd(packed_desc, 8, 4) == 1 &&
+            check(rd(packed_desc, 0, 1) == 2 && rd(packed_desc, 1, 1) == 8 && rd(packed_desc, 4, 4) == 1 &&
+                      rd(packed_desc, 8, 4) == 0 && all_bytes(packed_desc + 12, 4, 0xcd) &&
                       rd(tile_shape, 0, 4) == 256 && rd(tile_shape, 4, 4) == 256,
-                  "slot 10 64KB_D array: 2 standard / 8 packed mips, 256x256x1 tile shape");
+                  "slot 10 64KB_D array: 2 standard / 8 packed mips, 256x256x1 tile shape, canary untouched");
             check(rd(entries, 0, 4) == 2 && rd(entries, 4, 2) == 2 && rd(entries, 8, 4) == 2 &&
                       rd(entries + 12, 8, 4) == 1 && rd(entries + 10 * 12, 8, 4) == 8,
                   "slot 10 64KB_D array: slice 0 at tiles 2 and 1, slice 1 mip 0 at tile 8");
@@ -413,14 +443,16 @@ int main() {
             const auto* v = *static_cast<void* const* const*>(c4k);
             std::uint32_t num_tiles = 999, count = 7;
             std::uint8_t packed_desc[16], tile_shape[12], entries[7 * 12];
+            std::memset(packed_desc, 0xcd, sizeof(packed_desc));
             std::memset(tile_shape, 0xcd, sizeof(tile_shape));
             check(reinterpret_cast<Slot10Fn>(v[10])(c4k, &num_tiles, packed_desc, tile_shape, &count, 0, entries) ==
                       S_OK,
                   "slot 10 returns S_OK for a 4KB_S description");
-            check(num_tiles == 2 && rd(packed_desc, 0, 4) == 3 && rd(packed_desc, 4, 4) == 4 &&
-                      rd(packed_desc, 8, 4) == 1 && rd(tile_shape, 0, 4) == 0 && rd(tile_shape, 4, 4) == 0 &&
-                      rd(tile_shape, 8, 4) == 0,
-                  "slot 10 4KB_S: 2 tiles, 3 standard / 4 packed mips, zero tile shape");
+            check(num_tiles == 2 && rd(packed_desc, 0, 1) == 3 && rd(packed_desc, 1, 1) == 4 &&
+                      rd(packed_desc, 4, 4) == 1 && rd(packed_desc, 8, 4) == 0 &&
+                      all_bytes(packed_desc + 12, 4, 0xcd) && rd(tile_shape, 0, 4) == 0 &&
+                      rd(tile_shape, 4, 4) == 0 && rd(tile_shape, 8, 4) == 0,
+                  "slot 10 4KB_S: 2 tiles, 3 standard / 4 packed mips, zero tile shape, canary untouched");
             check(count == 7 && rd(entries, 0, 4) == 1 && rd(entries, 8, 4) == 0 &&
                       rd(entries + 3 * 12, 8, 4) == 0xffffffffu,
                   "slot 10 4KB_S: standard mips fit one 64 KiB tile each, mips 3..6 packed");
