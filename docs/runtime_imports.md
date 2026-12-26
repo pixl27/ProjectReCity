@@ -165,19 +165,34 @@ policy "other" (none is counted as returning an `HRESULT`), and they come from s
 
 The game executable imports two functions from `xg_xs.dll`, the console's texture layout library:
 `XGSuggestSwizzleMode` (2 call sites, in the helper that fills a texture description) and `XGCreateTextureComputer`
-(4 call sites, which use slots 1, 2, 8 and 10 of the returned object's vtable). `XGSuggestSwizzleMode` returns
-`E_NOTIMPL` and writes nothing. `XGCreateTextureComputer` returns `S_OK` with a computer that keeps the 56-byte
-description. Slot 10 (`GetResourceTiling` in the D3D12 device method's shape, with the computer standing in for the
-resource) answers the console tiled layouts (`0x102` SW_256B_D, `0x105` SW_4KB_S, `0x10a` SW_64KB_D) from
-`runtime/src/gfx10_texture_layout.h`: the packed mip tail at offset 0, mips smallest first with mip 0 last,
-slice-major arrays and thick 3D blocks; each standard mip reports its start tile index in 64 KiB units (the title's
-streamer shifts it into its file-virtual offset), its tile count, and the standard tile shape in texels only when a
-tile block fills a 64 KiB tile; packed mips report `D3D12_PACKED_TILE`. The linear layout (`0x100` or unset) and
-every other description are refused without writing (`E_NOTIMPL`). Slot 1 (read as `Release`) does nothing, and
-every other slot up to 31 logs its index and caller once and returns `E_NOTIMPL` without writing its arguments. The
-call shapes and the reasoning are at the top of the file; `xg_xs_test` covers slot 10 and `gfx10_tiling_test` the
-layout model. The table above was measured before this shim and still lists these two as unimplemented; they are
-served now.
+(4 call sites, which use slots 1, 2, 8 and 10 of the returned object's vtable). `XGSuggestSwizzleMode` recommends
+the linear layout (`0x100`) and returns `S_OK`. `XGCreateTextureComputer` returns `S_OK` with a computer that keeps
+the 56-byte description and models the console linear layout (`runtime/shims/xbox_texture_layout.h`: 256-byte padded
+rows, 512-aligned subresources, uniform array-slice stride, 64 KiB-rounded total): slot 2 fills the 0x1b38-byte
+`XG_RESOURCE_LAYOUT` (header, one 0x6c8-byte plane layout, fifteen 0x70 mip entries, measured against the title's
+readers at `game+0x979c75` and `game+0x5121a5e`), and slot 8 copies rows into those padded rows at the subresource
+offsets (up to the source row pitch) and notifies the Vulkan device that placed a linear texture there (device slot
+133, `rt::xg_xs::host_write_hook`). Slot 6 (`GetTexelElementOffsetBytes`) returns the offset of an element in that
+layout (subresource offset + y * row pitch + x * bytes per block, plus z * slice pitch for a volume) and clears the
+bit offset. Slot 9 (`CopyFromSubresource(dst, plane, subresource, 0, texel base, dst row pitch, dst slice
+pitch)`) copies one layout subresource out of the title's pages row by row, reading uncommitted pages as zero. Slots
+3-5 return the resource size (64 KiB-rounded total), the base alignment (64 KiB) and the offset of a mip in plane 0.
+Slot 10 (`GetResourceTiling` in the D3D12 device method's shape, with the computer standing in for the resource)
+reports the console tiling: the linear layout answers from the shared `resource_tiling.h` model (64 KiB standard
+tile shapes, standard mips then each array slice's packed tail; `D3D12_PACKED_TILE`), and the console tiled
+layouts (`0x102` SW_256B_D, `0x105` SW_4KB_S, `0x10a` SW_64KB_D) from `runtime/src/gfx10_texture_layout.h` (mip
+tail at offset 0, mips smallest first, slice-major arrays, thick 3D blocks): each standard mip reports its start
+tile index in 64 KiB units (the title's streamer shifts it into its file-virtual offset), its tile count, and the
+standard tile shape only when a tile block fills a 64 KiB tile; packed mips report `D3D12_PACKED_TILE`. Slots 2-9
+still model only the linear layout. Slot 1 (read as `Release`) does nothing. Slots other than 0-6, 8, 9 and 10
+behave the same. The call shapes and the reasoning
+are at the top of the file; `xg_xs_test` covers them and `gfx10_tiling_test` covers the tiled layout model. The
+table above was measured before this shim and still lists these two as unimplemented; they are served now.
+
+The `chad.dll` and `xapu.dll` imports are served by `runtime/shims/xapu_chad.cpp` as no-ops: `XDspConnect*` and
+`XDspActivate` return 0 (success), `XDspSubmitCommand` accepts and drops commands, `XApuConnect` hands out three
+opaque zeroed handles, commands are accepted, and the result queue reports count 0 (`XApuGetResultCount`);
+`xapu_chad_test` covers the ten exports through the registry.
 
 Only two of these DLLs have a shim in the repository (`xmem.dll` and `d3d12_xs.dll`), and they are not complete:
 they hold 8 of the 30 unimplemented imports. The other 22 are in five DLLs (`xg_xs.dll`, `XCRDAPI.dll`, `chad.dll`,
