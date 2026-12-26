@@ -165,13 +165,19 @@ policy "other" (none is counted as returning an `HRESULT`), and they come from s
 
 The game executable imports two functions from `xg_xs.dll`, the console's texture layout library:
 `XGSuggestSwizzleMode` (2 call sites, in the helper that fills a texture description) and `XGCreateTextureComputer`
-(4 call sites, which use slots 1, 2, 8 and 10 of the returned object's vtable). The runtime has no model of the console
-resource layout, so `runtime/shims/xg_xs.cpp` computes none: both return `E_NOTIMPL` and write no layout. Two of the
-four `XGCreateTextureComputer` callers ignore the HRESULT and call through the object at once, so the shim still stores
-a static object in the out pointer; its slot 1 (read as `Release`) does nothing, and every other slot up to 31 logs its
-index and caller once and returns `E_NOTIMPL` without writing its arguments. The call shapes and the reasoning are at
-the top of the file; `xg_xs_test` covers them. Textures whose layout the game asks for are therefore not laid out yet.
-The table above was measured before this shim and still lists these two as unimplemented; they are served now.
+(4 call sites, which use slots 1, 2, 8 and 10 of the returned object's vtable). `XGSuggestSwizzleMode` returns
+`E_NOTIMPL` and writes nothing. `XGCreateTextureComputer` returns `S_OK` with a computer that keeps the 56-byte
+description. Slot 10 (`GetResourceTiling` in the D3D12 device method's shape, with the computer standing in for the
+resource) answers the console tiled layouts (`0x102` SW_256B_D, `0x105` SW_4KB_S, `0x10a` SW_64KB_D) from
+`runtime/src/gfx10_texture_layout.h`: the packed mip tail at offset 0, mips smallest first with mip 0 last,
+slice-major arrays and thick 3D blocks; each standard mip reports its start tile index in 64 KiB units (the title's
+streamer shifts it into its file-virtual offset), its tile count, and the standard tile shape in texels only when a
+tile block fills a 64 KiB tile; packed mips report `D3D12_PACKED_TILE`. The linear layout (`0x100` or unset) and
+every other description are refused without writing (`E_NOTIMPL`). Slot 1 (read as `Release`) does nothing, and
+every other slot up to 31 logs its index and caller once and returns `E_NOTIMPL` without writing its arguments. The
+call shapes and the reasoning are at the top of the file; `xg_xs_test` covers slot 10 and `gfx10_tiling_test` the
+layout model. The table above was measured before this shim and still lists these two as unimplemented; they are
+served now.
 
 Only two of these DLLs have a shim in the repository (`xmem.dll` and `d3d12_xs.dll`), and they are not complete:
 they hold 8 of the 30 unimplemented imports. The other 22 are in five DLLs (`xg_xs.dll`, `XCRDAPI.dll`, `chad.dll`,
