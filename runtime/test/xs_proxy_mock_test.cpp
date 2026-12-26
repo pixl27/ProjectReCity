@@ -1307,6 +1307,7 @@ int check_console_allocation_and_range_slots() {
     EXPECT(static_cast<std::uint32_t>(mock->grai_desc.Flags) == 0x5);
     EXPECT(mock->grai_desc.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR);
     EXPECT(mock->grai_desc.Width == 0x20000);
+    EXPECT(xs::device_slot_overridden(25));
 
     EXPECT(release(device) == 0 && mock->refs == 0);
     std::printf("%s: console slots 25 and 74 sanitize the allocation description and register the mapped range\n",
