@@ -41,7 +41,6 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <utility>
 
@@ -200,18 +199,13 @@ constexpr auto make_vtable(std::index_sequence<Slot...>) {
 }
 
 const auto kVtable = make_vtable(std::make_index_sequence<kSlots>{});
-Computer* g_computer = nullptr;
+Computer g_computer{kVtable.data()};
 
 HRESULT __stdcall XGCreateTextureComputer(const void* desc, void** out) {
     if (!out) return E_POINTER;
-    if (!g_computer) {
-        g_computer = static_cast<Computer*>(std::calloc(1, sizeof(Computer)));
-        if (!g_computer) return E_OUTOFMEMORY;
-        g_computer->vtable = kVtable.data();
-    }
-    if (desc) std::memcpy(g_computer->desc, desc, sizeof(g_computer->desc));
-    else std::memset(g_computer->desc, 0, sizeof(g_computer->desc));
-    *out = g_computer;
+    if (desc) std::memcpy(g_computer.desc, desc, sizeof(g_computer.desc));
+    else std::memset(g_computer.desc, 0, sizeof(g_computer.desc));
+    *out = &g_computer;
     return S_OK;
 }
 
