@@ -2089,8 +2089,9 @@ The trace will enumerate them.
     a VS stream builds the same PSO as the classic call.
   - `E_INVALIDARG`, as on the PC runtime: a type given twice, an unknown type, a truncated stream, MS with VS,
     tessellation or GS, CS with a graphics stage, or no stage at all.
-  - `E_NOTIMPL` with a log, for what is not built yet: an AS, a depth-bounds test, separate front and back stencil
-    masks, view instancing.
+  - `E_NOTIMPL` with a log, for what is not built yet: an AS, separate front and back stencil masks, view instancing.
+  - `DEPTH_STENCIL1`/`2`'s `DepthBoundsTestEnable` is accepted and ignored: the bounds themselves are dynamic
+    (`OMSetDepthBounds`), which the layer does not implement, and `OPTIONS21` reports `DepthBounds` false.
   - `RASTERIZER1`/`2`'s float depth bias is truncated to the integer the PSO path takes, with a log.
 - **Mesh PSO:** the MS (`ms` index entry by FSSM hash) and PS on the mesh stage. It has no vertex input or input
   assembly; the input layout, topology type and strip cut are ignored, as D3D12 ignores them for mesh PSOs. Topology
@@ -2198,13 +2199,20 @@ The trace will enumerate them.
     not a storage-image read. Typed buffer UAVs: the layer now writes their V# (section 3.4, "Buffer UAVs"); the
     gap left is `rdna2spirv.py` `FORMATS`, which decodes only some buffer formats (the 32-bit SINT ones, but no
     8/16-bit SINT/UINT other than the RGBA8 and RGBA16 UINT ones, and no 10_11_11).
-  - The UAV atomic bits other than exchange for `R32_UINT`, whose UAV views get the `r32ui` storage view. Today
-    that works on 2D UAVs only: the translator's image atomics and the `r32ui` slots cover 2D and 3D, and the
-    layer creates no 3D UAV views yet. There is no `image_atomic_swap`, and `R32_SINT` gets no `r32ui` view.
+  - The UAV atomic bits other than exchange for `R32_UINT`, whose UAV views get the `r32ui` storage view. That
+    works on 2D and 3D UAVs: the translator's image atomics and the `r32ui` slots cover both, and
+    `CreateUnorderedAccessView` accepts `D3D12_UAV_DIMENSION_TEXTURE3D` (whole-volume views; a W slice range is
+    logged once and ignored, since the T# cannot encode one). There is no `image_atomic_swap`, and `R32_SINT` gets
+    no `r32ui` view.
   - `MULTISAMPLE_RENDERTARGET` for depth formats, from the same usages `MULTISAMPLE_QUALITY_LEVELS` queries.
   - No integer resolve, no 1D block-compressed. Depth formats are 2D and cube only: no 3D, shader reads, UAVs,
     buffer or vertex use, and no 1D, which native D3D12 allows but the layer's resource creation refuses.
   - TYPELESS formats report texture dimensions and `MIP` only.
+  - Xbox-only format values 118–120 are the `D16_UNORM_S8_UINT` family (118 typed, 119 depth-plane
+    `R16_UNORM_X8_TYPELESS`, 120 stencil-plane `X16_TYPELESS_G8_UINT`; the PC `dxgiformat.h` stops at 115). No GPU
+    measured here exposes `VK_FORMAT_D16_UNORM_S8_UINT`, so the family maps to `D24_UNORM_S8_UINT`, and the
+    existing D24→D32 fallback applies where even that is absent. `CheckFeatureSupport` and
+    `GetResourceAllocationInfo` admit the three values instead of failing every format past `A4B4G4R4_UNORM`.
 
   `d3d12_vulkan_device_test` checks these bits for every format that both the layer and native D3D12 on the same
   adapter (matched by LUID or PCI ID) support. Some checks compare with the host and some check the layer's own
