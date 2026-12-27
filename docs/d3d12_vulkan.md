@@ -2057,6 +2057,12 @@ Pipeline creation:
   `vk_pipeline_check` was not reused by the Wine-hosted runtime (the driver compiled the same pipeline
   differently in the two processes; the pipeline key matched but its option hash did not), while the runtime's
   own file does match.
+- Compute pipelines whose shader module is over 2 MiB are not built in `CreateComputePipelineState`: the driver
+  takes minutes and gigabytes of host memory for the largest of them (a 15 MB screen-probe shader took over 25
+  minutes and 21 GB on an RTX 3060), and a loader worker sitting there holds the pool permits a boot job waits
+  on. Their shader module and layout are made at creation and the pipeline is built on the first
+  `SetPipelineState` that binds it, one at a time through a device-wide gate; a PSO that is created but never
+  bound compiles nothing. Smaller compute pipelines are built at creation as before.
   The offline checker matches the runtime's layout and subgroup request for compute shaders with no descriptor
   bindings and the standard 144-byte push-constant range.
   `GetCachedBlob` records the vendor, device, driver version, `pipelineCacheUUID` and a SHA-256 of the description

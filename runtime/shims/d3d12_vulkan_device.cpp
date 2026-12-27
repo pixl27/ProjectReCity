@@ -643,11 +643,10 @@ struct DeviceState {
     // Pipelines created since the last write of pipeline_cache.bin, consumed by the saver below.
     std::atomic<std::uint32_t> pipelines_since_save{0};
     // The driver compiles the largest ray-tracing compute shaders mostly single-threaded, for minutes each and with
-    // gigabytes of host memory: a dozen of them at once took over 20 GB and the process was OOM-killed. Modules over
-    // this many bytes share a small gate; smaller ones compile freely.
+    // gigabytes of host memory (one 15 MB module took over 25 minutes and 21 GB on an RTX 3060). Modules over this
+    // many bytes are compiled on first use, one at a time, instead of at pipeline creation.
     static constexpr std::size_t kLargeModuleBytes = 2u << 20;
-    static constexpr std::ptrdiff_t kLargeCompileSlots = 2;
-    std::counting_semaphore<> large_compile_gate{kLargeCompileSlots};
+    std::counting_semaphore<> large_compile_gate{1};
     std::atomic<bool> pipeline_cache_saver_stop{false};
     std::mutex pipeline_cache_saver_mutex;  // ~Device() takes it to wait out a save in flight
 
@@ -4173,23 +4172,22 @@ public:
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_size{};
         subgroup_size_for(*entry, required_size, pipeline_info.stage);
         pipeline_info.layout = pipeline_.layout;
-        struct LargeCompileSlot {
-            std::counting_semaphore<>* gate;
-            LargeCompileSlot(std::counting_semaphore<>& g, bool taken) : gate(taken ? &g : nullptr) {
-                if (gate) gate->acquire();
-            }
-            ~LargeCompileSlot() {
-                if (gate) gate->release();
-            }
-            LargeCompileSlot(const LargeCompileSlot&) = delete;
-            LargeCompileSlot& operator=(const LargeCompileSlot&) = delete;
-        };
-        const LargeCompileSlot large_compile(device_.large_compile_gate,
-                                             words.size() * sizeof(std::uint32_t) > DeviceState::kLargeModuleBytes);
-        if (vk.vkCreateComputePipelines(dev, device_.pipeline_cache(), 1, &pipeline_info, nullptr, &pipeline_.pipeline) !=
-            VK_SUCCESS)
-            return E_FAIL;
-        device_.note_pipeline_created();
+        const std::size_t module_bytes = words.size() * sizeof(std::uint32_t);
+        if (module_bytes > DeviceState::kLargeModuleBytes) {
+            // A module this large takes the driver minutes and gigabytes to compile, and a boot job can hold pool
+            // permits behind the worker that created it. Build the pipeline when a command list first binds it.
+            deferred_stage_ = pipeline_info.stage;
+            deferred_required_size_ = required_size;
+            if (pipeline_info.stage.pNext == &required_size) deferred_stage_.pNext = &deferred_required_size_;
+            deferred_name_ = entry->name;
+            deferred_bytes_ = module_bytes;
+            deferred_compile_.store(true, std::memory_order_release);
+        } else {
+            if (vk.vkCreateComputePipelines(dev, device_.pipeline_cache(), 1, &pipeline_info, nullptr, &pipeline_.pipeline) !=
+                VK_SUCCESS)
+                return E_FAIL;
+            device_.note_pipeline_created();
+        }
 
         // The code base: shaders read constant tables embedded in their own program through s_getpc_b64. The
         // translator's code offsets are into the bytes the key hashes (the FSSM blob, or the kind-6 program).
@@ -4205,7 +4203,44 @@ public:
         return S_OK;
     }
 
+    // Builds a deferred compute pipeline the first time a command list binds it; smaller pipelines are already built.
+    HRESULT ensure_compute_compiled() {
+        if (!deferred_compile_.load(std::memory_order_acquire)) return S_OK;
+        std::lock_guard lock(compile_mutex_);
+        if (!deferred_compile_.load(std::memory_order_relaxed)) return S_OK;
+        auto& vk = device_.context->vk;
+        const VkDevice dev = device_.info.device;
+        VkComputePipelineCreateInfo pipeline_info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pipeline_info.stage = deferred_stage_;
+        pipeline_info.layout = pipeline_.layout;
+        struct LargeCompileSlot {
+            std::counting_semaphore<>* gate;
+            LargeCompileSlot(std::counting_semaphore<>& g, bool taken) : gate(taken ? &g : nullptr) {
+                if (gate) gate->acquire();
+            }
+            ~LargeCompileSlot() {
+                if (gate) gate->release();
+            }
+            LargeCompileSlot(const LargeCompileSlot&) = delete;
+            LargeCompileSlot& operator=(const LargeCompileSlot&) = delete;
+        };
+        const LargeCompileSlot large_compile(device_.large_compile_gate, true);
+        if (vk.vkCreateComputePipelines(dev, device_.pipeline_cache(), 1, &pipeline_info, nullptr, &pipeline_.pipeline) !=
+            VK_SUCCESS)
+            return compile_failed();
+        device_.note_pipeline_created();
+        device_.context->add_pipeline(id(), pipeline_);
+        deferred_compile_.store(false, std::memory_order_release);
+        return S_OK;
+    }
+
 private:
+    HRESULT compile_failed() {
+        std::fprintf(stderr, "[rt] d3d12: deferred compute pipeline %s failed to compile (%zu bytes)\n",
+                     deferred_name_.c_str(), deferred_bytes_);
+        return E_FAIL;
+    }
+
     // What a graphics pipeline is made from, so variants can be built at draw time.
     struct Recipe {
         bool mesh = false;  // no vertex input or input assembly state, and no dynamic topology or strides
@@ -4336,6 +4371,13 @@ private:
     VkDeviceSize code_bytes_ = 0;
     bool registered_ = false;
     bool is_graphics_ = false;
+    // A compute module over DeviceState::kLargeModuleBytes gets its pipeline on first bind (ensure_compute_compiled).
+    std::atomic<bool> deferred_compile_{false};
+    std::mutex compile_mutex_;
+    VkPipelineShaderStageCreateInfo deferred_stage_{};
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo deferred_required_size_{};
+    std::string deferred_name_;
+    std::size_t deferred_bytes_ = 0;
     std::vector<recity::SubgroupRequest> subgroup_requests_;  // one per stage, in creation order
     recity::cached_pso::Key cache_key_;
 };
@@ -8972,6 +9014,11 @@ const RootArgumentLayout* root_signature_layout(ID3D12RootSignature* signature) 
 std::uintptr_t compute_pipeline_id(ID3D12PipelineState* pipeline) {
     const PipelineState* p = PipelineState::from<PipelineState>(pipeline);
     return p && p->compute() ? p->id() : 0;
+}
+
+bool ensure_compute_pipeline_ready(ID3D12PipelineState* pipeline) {
+    PipelineState* p = PipelineState::from<PipelineState>(pipeline);
+    return !p || SUCCEEDED(p->ensure_compute_compiled());
 }
 
 std::uintptr_t graphics_pipeline_id(ID3D12PipelineState* pipeline) {
