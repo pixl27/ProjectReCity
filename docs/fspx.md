@@ -126,7 +126,9 @@ program whose kind 0 is too short for word 4 keeps the code heuristic.
 ## Kind 6: the program
 
 - **Not compressed.** Each program holds exactly one `s_endpgm`, followed by padding (mostly `s_nop 0`).
-- **A 36-byte prologue** comes first. It is three 12-byte VOP3 words with opcode 0x180 (bits 31..16 = `0xD580`), plus
+- **A 36-byte prologue** comes first. It is three 12-byte VOP3 words with opcode 0x180 (bits 31..16 = `0xD580`) — the
+  pipeline library's compute programs have three of these groups or two (24 bytes; docs/shader_library.md;
+  `fspx_unpack.prologue_groups`) — plus
   literals.
   - They carry the container's shader hash. Measured: the low halves of words 0 and 3 and the literals in words 2 and
     5 equal the 16 bytes after kind 7's `0x43` word, which are the digest in the container's `HASH` part, in all 29.

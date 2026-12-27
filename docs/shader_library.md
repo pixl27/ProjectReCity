@@ -81,7 +81,10 @@ have the sizes and shapes of the four [FSPX](fspx.md) kinds:
 
 **Programs.** 52 to 239,464 bytes (median 3,968; 238,829,764 in total), padded to 256 bytes with `s_code_end`.
 21,463 of them start with the 36-byte prologue FSPX programs have, three 12-byte VOP3 opcode-0x180 words with
-literals (`fspx_unpack.code_range` finds it); 59 have none. The code runs from there to the last 4-byte-aligned
+literals (`fspx_unpack.code_range` finds it); 59 have none. Among the 2,684 compute programs, 2,634 start with
+three of those 12-byte groups and 50 with two (24 bytes, words 0 and 3 with bits 31..16 = 0xD580, then
+`s_inst_prefetch`); `fspx_unpack.prologue_groups` counts 2 or 3 and `code_range` skips either (measured
+2026-12-27 over `<work>/library/fspx`). The code runs from there to the last 4-byte-aligned
 `s_endpgm`, as for FSSM blobs. 579 of the first 3,000 pixel programs have more than one. Ending at the first one,
 as for FSPX, cut off code their branches reach: 2,281 "branch target outside code" and 1,662 "branch into data" over
 all stages.
