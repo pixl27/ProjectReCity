@@ -205,7 +205,8 @@ USER_SGPRS = 32
 NOOPS = {"s_sleep", "v_nop", "v_pipeflush", "s_nop", "s_inst_prefetch", "s_endpgm", "s_setprio", "s_clause",
          "s_delay_alu", "s_waitcnt", "s_waitcnt_vscnt", "s_waitcnt_vmcnt", "s_waitcnt_expcnt", "s_waitcnt_lgkmcnt",
          "s_waitcnt_depctr", "s_icache_inv", "s_ttracedata", "s_ttracedata_imm", "s_code_end", "s_version",
-         "ds_nop", "v_clrexcp", "s_atc_probe", "s_atc_probe_buffer", "s_incperflevel", "s_decperflevel", "s_wakeup"}
+         "ds_nop", "v_clrexcp", "s_atc_probe", "s_atc_probe_buffer", "s_incperflevel", "s_decperflevel", "s_wakeup",
+         "s_sethalt"}   # s_sethalt: a halt only before s_endpgm, checked where the program is parsed
 
 F2 = {"v_add_f32": "OpFAdd", "v_sub_f32": "OpFSub", "v_mul_f32": "OpFMul",
       "v_max_f32": "max", "v_min_f32": "min"}
@@ -17424,6 +17425,14 @@ def translate(path):
             raise Unsupported("reachable instruction with normalized encoding")
     else:
         check_printed_encodings(path, info)
+    # s_sethalt (SOPP 0x0d): sets the wave's HALT bit (SIMM16[0]; SIMM16[2] selects FATAL_HALT instead). Nothing is
+    # emitted: a halt right before s_endpgm ends the wave where the s_endpgm does, and s_sethalt 0 changes nothing.
+    # A halt with more code after it would stop the wave mid-stream; refused.
+    for k, i in enumerate(insns):
+        if base_op(i["op"]) == "s_sethalt" and i["args"] and (i["args"][0].get("v", 0) & 1):
+            nxt = insns[k + 1] if k + 1 < len(insns) else None
+            if nxt is None or base_op(nxt["op"]) != "s_endpgm":
+                raise Unsupported("s_sethalt before more code")
     g = Gen(stage, hoist_reg_ptrs=True, cache_active=True)
     g.exec_static_true = not any(writes_exec(i) for i in insns)
     if stage in ("vs", "ms"):   # --f16-interp-fallback places the decoded halves clear of every param
