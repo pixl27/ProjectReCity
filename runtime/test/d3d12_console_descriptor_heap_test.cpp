@@ -1,8 +1,8 @@
 // Console Xbox CreateDescriptorHeap (issue #313 comment 7107265058) passes a 16-byte PC
 // D3D12_DESCRIPTOR_HEAP_DESC followed by address at +0x10 and size at +0x18. The title asserts
 // GetCPUDescriptorHandleForHeapStart() == address. This tests the explicit ReCity console-heap
-// creation path used by the Xbox device proxy slot 14. It does not cover title-memory aliasing /
-// section 3.3 backing.
+// creation path used by the Xbox device proxy slot 14 and the arena shadow that backs the heap
+// (descriptor-table VAs inside the console range map into it; titles do not own that range).
 #include "vk_test_device.h"
 #include "../shims/d3d12_com.h"
 #include "../shims/d3d12_xs_device.h"
@@ -59,6 +59,21 @@ bool check_console_addressed_heap(ID3D12Device* device) {
     if (got.Type != desc.Type || got.NumDescriptors != desc.NumDescriptors || got.Flags != desc.Flags ||
         got.NodeMask != 1) {
         std::fprintf(stderr, "GetDesc mismatch\n");
+        return false;
+    }
+    // The heap has an arena shadow: a descriptor table inside it maps to another address (the shadow range), while a
+    // VA outside every console heap is returned unchanged. The title address here is unmapped, so this also covers
+    // the zero-fill path for uncommitted title pages.
+    const std::uint64_t table = address + 2ull * 32ull;
+    const std::uint64_t mapped = rt::d3d12::console_descriptor_table_va(table, 2);
+    if (!mapped || mapped == table) {
+        std::fprintf(stderr, "console descriptor table was not translated: got 0x%llx title 0x%llx\n",
+                     static_cast<unsigned long long>(mapped), static_cast<unsigned long long>(table));
+        return false;
+    }
+    const std::uint64_t outside = address + 0x100000ull;
+    if (rt::d3d12::console_descriptor_table_va(outside, 2) != outside) {
+        std::fprintf(stderr, "a VA outside the console heap was translated\n");
         return false;
     }
     return true;
@@ -130,9 +145,14 @@ bool check_normal_heap_unchanged(ID3D12Device* device) {
 
 int main() {
     vktest::Device vk;
+    vk.request_buffer_device_address = true;  // the descriptor heap shadow lives in the GPU address arena
     const auto status = vk.initialize();
     if (status == vktest::DeviceStatus::unavailable) return 77;
     if (status != vktest::DeviceStatus::ready) return 1;
+    if (!vk.buffer_device_address) {
+        std::fprintf(stderr, "bufferDeviceAddress is required for the console heap shadow\n");
+        return 77;
+    }
 
     Ref<ID3D12Device> device;
     rt::d3d12::VulkanDeviceInfo info{};
@@ -142,6 +162,7 @@ int main() {
     info.device = vk.device;
     info.queue = vk.queue;
     info.queue_family = vk.family;
+    info.buffer_device_address = vk.buffer_device_address;
     if (FAILED(rt::d3d12::create_vulkan_device(info, IID_PPV_ARGS(device.put()))) || !device.get()) {
         std::fprintf(stderr, "create_vulkan_device failed\n");
         return 1;

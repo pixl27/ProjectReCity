@@ -85,6 +85,128 @@ void log_once(const char* what, int value) {
     if (seen.insert({what, value}).second) std::fprintf(stderr, "[rt] d3d12: %s %d\n", what, value);
 }
 
+// Console-addressed descriptor heaps (Xbox slot 14): the title owns the heap at a console address and gets that
+// address as both CPU and GPU handle. Shaders read descriptors as heap_base + console VA, so the heap also needs a
+// shadow range in the GPU address arena; descriptor-table handles into the console range are translated to it.
+struct ConsoleHeapShadow {
+    struct Patch {
+        std::uint64_t owner = 0;  // table delta that produced the rewrite
+        std::uint32_t w0 = 0;
+        std::uint32_t w1 = 0;
+    };
+    std::uint64_t address = 0;
+    std::uint64_t size = 0;
+    std::uint64_t shadow_offset = 0;
+    std::uint8_t* shadow = nullptr;
+    std::map<std::uint64_t, Patch> patched;  // heap offset -> rewritten V# base words
+};
+std::mutex g_console_heap_mutex;
+std::vector<ConsoleHeapShadow> g_console_heaps;
+
+void register_console_heap_shadow(std::uint64_t address, std::uint64_t size, std::uint64_t shadow_offset,
+                                  std::uint8_t* shadow) {
+    std::lock_guard<std::mutex> lock(g_console_heap_mutex);
+    ConsoleHeapShadow entry;
+    entry.address = address;
+    entry.size = size;
+    entry.shadow_offset = shadow_offset;
+    entry.shadow = shadow;
+    g_console_heaps.push_back(std::move(entry));
+}
+
+void unregister_console_heap_shadow(std::uint64_t address, const std::uint8_t* shadow) {
+    std::lock_guard<std::mutex> lock(g_console_heap_mutex);
+    g_console_heaps.erase(
+        std::remove_if(g_console_heaps.begin(), g_console_heaps.end(),
+                       [address, shadow](const ConsoleHeapShadow& h) {
+                           return h.address == address && h.shadow == shadow;
+                       }),
+        g_console_heaps.end());
+}
+
+std::uint64_t translate_console_descriptor_table(std::uint64_t va, std::uint32_t descriptors) {
+    if (!va) return va;
+    std::lock_guard<std::mutex> lock(g_console_heap_mutex);
+    for (ConsoleHeapShadow& h : g_console_heaps) {
+        if (va < h.address || va >= h.address + h.size) continue;
+        const std::uint64_t delta = va - h.address;
+        const auto reapply = [&h](std::uint64_t from, std::uint64_t to) {
+            for (auto it = h.patched.lower_bound(from); it != h.patched.end() && it->first < to; ++it) {
+                std::memcpy(h.shadow + it->first, &it->second.w0, 4);
+                std::memcpy(h.shadow + it->first + 4, &it->second.w1, 4);
+            }
+        };
+        std::uint32_t want = descriptors ? descriptors : 8;
+        if (want < 8) want = 8;
+        // The copy is per table bind, so a declared table span is bounded (128 KiB); a larger span keeps its
+        // first slots and leaves the rest zero, named once instead of silently.
+        constexpr std::uint32_t kMaxTableDescriptors = 4096;
+        if (want > kMaxTableDescriptors) {
+            log_once("console descriptor table larger than 4096 descriptors; slots beyond stay zero; declared",
+                     int(want));
+            want = kMaxTableDescriptors;
+        }
+        std::uint64_t bytes = std::uint64_t(want) * kDescriptorSize;
+        if (bytes > h.size - delta) bytes = h.size - delta;
+        const auto src = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(va));
+        // Copy the title's bytes when they are mapped; an uncommitted page stays zero in the shadow.
+        std::uint64_t done = 0;
+        while (done < bytes) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            const std::uintptr_t at = reinterpret_cast<std::uintptr_t>(src + done);
+            const SIZE_T q = VirtualQuery(reinterpret_cast<const void*>(at), &mbi, sizeof(mbi));
+            std::uint64_t chunk = bytes - done;
+            if (q == sizeof(mbi)) {
+                const std::uint64_t next = std::uintptr_t(mbi.BaseAddress) + mbi.RegionSize;
+                if (next > at && next - at < chunk) chunk = next - at;
+            }
+            if (!IsBadReadPtr(reinterpret_cast<const void*>(at), static_cast<SIZE_T>(chunk)))
+                std::memcpy(h.shadow + delta + done, reinterpret_cast<const void*>(at), std::size_t(chunk));
+            else
+                std::memset(h.shadow + delta + done, 0, std::size_t(chunk));
+            done += chunk;
+        }
+        // Fresh descriptor bytes replaced this table's slots: drop its old V# patches, keep and reapply patches
+        // other tables had in the range the copy may have crossed.
+        for (auto it = h.patched.lower_bound(delta); it != h.patched.end() && it->first < delta + bytes;) {
+            if (it->second.owner == delta) it = h.patched.erase(it);
+            else ++it;
+        }
+        reapply(delta, delta + bytes);
+        // V# descriptors hold a console VA the shader dereferences as heap_base + base. A base inside this title
+        // heap (constant data stored beside its table) is copied into the same offset of the arena shadow and
+        // rewritten to the shadow VA; other buffers are left alone.
+        for (std::uint32_t i = 0; i < want; ++i) {
+            std::uint8_t* slot = h.shadow + delta + std::size_t(i) * kDescriptorSize;
+            std::uint32_t w[4]{};
+            std::memcpy(w, slot, sizeof(w));
+            if ((w[3] >> 30) != 0) continue;  // not a buffer V# (T# or padding)
+            const std::uint64_t base = (std::uint64_t(w[1] & 0xffff) << 32) | w[0];
+            if (base < h.address || base >= h.address + h.size) continue;
+            const std::uint32_t stride = (w[1] >> 16) & 0x3fff;
+            const std::uint32_t records = w[2];
+            std::uint64_t bytes = stride ? std::uint64_t(stride) * records : std::uint64_t(records);
+            if (!bytes) continue;
+            const std::uint64_t buf_delta = base - h.address;
+            if (buf_delta >= h.size) continue;
+            if (bytes > h.size - buf_delta) bytes = h.size - buf_delta;
+            if (bytes > 4u * 1024u * 1024u) bytes = 4u * 1024u * 1024u;
+            const auto src = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(base));
+            if (!IsBadReadPtr(src, static_cast<SIZE_T>(bytes)))
+                std::memcpy(h.shadow + buf_delta, src, std::size_t(bytes));
+            reapply(buf_delta, buf_delta + bytes);
+            const std::uint64_t new_base = h.shadow_offset + buf_delta;
+            const std::uint32_t nw0 = std::uint32_t(new_base);
+            const std::uint32_t nw1 = (w[1] & 0xffff0000u) | std::uint32_t((new_base >> 32) & 0xffff);
+            std::memcpy(slot, &nw0, 4);
+            std::memcpy(slot + 4, &nw1, 4);
+            h.patched[delta + std::uint64_t(i) * kDescriptorSize] = {delta, nw0, nw1};
+        }
+        return h.shadow_offset + delta;
+    }
+    return va;
+}
+
 // Two test settings that make the standalone device look like a GPU with fewer Vulkan queues, so the path where D3D12
 // queues share a VkQueue runs on any GPU; both together give the Intel UHD 770 on Windows and lavapipe (one family,
 // one queue). RECITY_VK_MAX_QUEUES_PER_FAMILY=N (1 to 16): at most N VkQueues per queue family (unset, or not a
@@ -1711,11 +1833,22 @@ public:
           console_addressed_(console_address != 0) {
         const VkDeviceSize bytes = VkDeviceSize(desc_.NumDescriptors) * kDescriptorSize;
         if (console_addressed_) {
-            // The retail boot checks GetCPUDescriptorHandleForHeapStart() == address. Report the requested title VA
-            // now; backing this range with title memory / §3.3 aliasing is tracked separately.
+            // The retail boot checks GetCPUDescriptorHandleForHeapStart() == address. The CPU handle is the title's
+            // own console address; shaders read descriptors as heap_base + console VA, so keep a shadow range in
+            // the arena and translate descriptor-table handles into it (translate_console_descriptor_table).
             log_once("descriptor heap uses console address/size (not backed by title memory)", int(desc_.Type));
             cpu_ = reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(console_address_));
             in_arena_ = false;
+            if (device.arena.mapped && device.arena_allocate(bytes, 256, arena_offset_,
+                                                              DeviceState::arena_descriptor_heap)) {
+                shadow_ = device.arena.mapped + arena_offset_;
+                std::memset(shadow_, 0, std::size_t(bytes));
+                shadow_arena_ = true;
+                register_console_heap_shadow(console_address_, bytes, arena_offset_, shadow_);
+            } else {
+                log_once("console descriptor heap shadow: GPU address arena full, heap size in KiB:",
+                         int(std::min<VkDeviceSize>(bytes / 1024, INT_MAX)));
+            }
             return;
         }
         if ((desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) && device.arena.mapped) {
@@ -1736,6 +1869,11 @@ public:
     ~DescriptorHeap() override {
         if (in_arena_) device_.arena_release(arena_offset_, VkDeviceSize(desc_.NumDescriptors) * kDescriptorSize,
                                             DeviceState::arena_descriptor_heap);
+        if (shadow_arena_) {
+            unregister_console_heap_shadow(console_address_, shadow_);
+            device_.arena_release(arena_offset_, VkDeviceSize(desc_.NumDescriptors) * kDescriptorSize,
+                                  DeviceState::arena_descriptor_heap);
+        }
     }
 
     bool ok() const { return cpu_ != nullptr; }
@@ -1769,6 +1907,8 @@ private:
     std::uint8_t* cpu_ = nullptr;
     VkDeviceSize arena_offset_ = 0;
     bool in_arena_ = false;
+    std::uint8_t* shadow_ = nullptr;
+    bool shadow_arena_ = false;
     std::uint64_t console_address_ = 0;
     std::uint64_t console_size_ = 0;
     bool console_addressed_ = false;
@@ -6044,8 +6184,20 @@ public:
                     first = d;
                     break;
                 }
+            std::uint32_t table_descriptors = 0;
+            if (parsed.sig.params[i].type == rt::rootsig::ParamType::Table) {
+                std::uint32_t next = 0;
+                for (const auto& r : parsed.sig.params[i].ranges) {
+                    const std::uint32_t off =
+                        r.offset_in_table == rt::rootsig::kRangeOffsetAppend ? next : r.offset_in_table;
+                    const std::uint32_t end = off + r.num_descriptors;
+                    if (end > table_descriptors) table_descriptors = end;
+                    next = end;
+                }
+            }
             layout.parameters.push_back({parsed.sig.params[i].type, first, parsed.sig.params[i].num_values,
-                                         compute.ok ? compute.first_sgpr[i] : rt::rootsig::kNoSgpr});
+                                         compute.ok ? compute.first_sgpr[i] : rt::rootsig::kNoSgpr,
+                                         table_descriptors});
         }
         register_static_samplers(parsed.sig);
         auto* signature = new RootSignature(
@@ -9994,6 +10146,10 @@ bool has_global_realtime_privilege() {
 
 void set_global_realtime_privilege_override_for_test(int state) {
     g_global_realtime_privilege_override.store(state, std::memory_order_relaxed);
+}
+
+std::uint64_t console_descriptor_table_va(std::uint64_t va, std::uint32_t descriptors) {
+    return translate_console_descriptor_table(va, descriptors);
 }
 
 HRESULT create_console_descriptor_heap(ID3D12Device* device, const D3D12_DESCRIPTOR_HEAP_DESC* desc,

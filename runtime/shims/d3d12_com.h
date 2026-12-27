@@ -229,6 +229,10 @@ HRESULT create_console_descriptor_heap(ID3D12Device* device, const D3D12_DESCRIP
                                        D3D12_GPU_VIRTUAL_ADDRESS console_address, std::uint64_t console_size,
                                        REFIID riid, void** out);
 
+// Maps a descriptor-table GPU VA inside a console-addressed heap to the arena shadow that holds the same descriptors,
+// copying up to `descriptors` slots from the title's pages first. Returns `va` when no console-addressed heap owns it.
+std::uint64_t console_descriptor_table_va(std::uint64_t va, std::uint32_t descriptors);
+
 // The VkImage behind a texture created by such a device, or VK_NULL_HANDLE. For tests and the swapchain.
 VkImage vulkan_image(ID3D12Resource* resource);
 // The VkBuffer behind a buffer created by such a device, or VK_NULL_HANDLE. For tests.
@@ -389,6 +393,7 @@ struct RootArgumentLayout {
         std::uint32_t user_offset;     // graphics: first dword; unused for a parameter with no dwords
         std::uint32_t constant_count;  // constants only
         std::uint32_t compute_offset = rt::rootsig::kNoSgpr;  // compute: first user SGPR
+        std::uint32_t table_descriptors = 0;  // table only: descriptor slots the signature's ranges span
     };
     std::vector<Parameter> parameters;
     std::uint32_t flags = 0;  // D3D12_ROOT_SIGNATURE_FLAGS from the serialized blob
