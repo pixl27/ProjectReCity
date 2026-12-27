@@ -52,6 +52,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <semaphore>
 #include <set>
 #include <string>
 #include <thread>
@@ -641,6 +642,12 @@ struct DeviceState {
     VkPipelineCache pipeline_cache_handle = VK_NULL_HANDLE;
     // Pipelines created since the last write of pipeline_cache.bin, consumed by the saver below.
     std::atomic<std::uint32_t> pipelines_since_save{0};
+    // The driver compiles the largest ray-tracing compute shaders mostly single-threaded, for minutes each and with
+    // gigabytes of host memory: a dozen of them at once took over 20 GB and the process was OOM-killed. Modules over
+    // this many bytes share a small gate; smaller ones compile freely.
+    static constexpr std::size_t kLargeModuleBytes = 2u << 20;
+    static constexpr std::ptrdiff_t kLargeCompileSlots = 2;
+    std::counting_semaphore<> large_compile_gate{kLargeCompileSlots};
     std::atomic<bool> pipeline_cache_saver_stop{false};
     std::mutex pipeline_cache_saver_mutex;  // ~Device() takes it to wait out a save in flight
 
@@ -4166,6 +4173,19 @@ public:
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_size{};
         subgroup_size_for(*entry, required_size, pipeline_info.stage);
         pipeline_info.layout = pipeline_.layout;
+        struct LargeCompileSlot {
+            std::counting_semaphore<>* gate;
+            LargeCompileSlot(std::counting_semaphore<>& g, bool taken) : gate(taken ? &g : nullptr) {
+                if (gate) gate->acquire();
+            }
+            ~LargeCompileSlot() {
+                if (gate) gate->release();
+            }
+            LargeCompileSlot(const LargeCompileSlot&) = delete;
+            LargeCompileSlot& operator=(const LargeCompileSlot&) = delete;
+        };
+        const LargeCompileSlot large_compile(device_.large_compile_gate,
+                                             words.size() * sizeof(std::uint32_t) > DeviceState::kLargeModuleBytes);
         if (vk.vkCreateComputePipelines(dev, device_.pipeline_cache(), 1, &pipeline_info, nullptr, &pipeline_.pipeline) !=
             VK_SUCCESS)
             return E_FAIL;
