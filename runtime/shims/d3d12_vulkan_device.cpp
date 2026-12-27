@@ -42,6 +42,7 @@
 #include <atomic>
 #include <bit>
 #include <cctype>
+#include <chrono>
 #include <climits>
 #include <cstdlib>
 #include <filesystem>
@@ -53,6 +54,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <cwchar>
 #include <vector>
@@ -132,6 +134,44 @@ std::filesystem::path pipeline_cache_path() {
     if (!length || length >= path.size()) return {};
     path.resize(length);
     return std::filesystem::path(path).parent_path() / L"pipeline_cache.bin";
+}
+
+// Writes a pipeline cache to a temporary file beside the destination and renames it over, so a run that ends
+// while saving never leaves a truncated pipeline_cache.bin for the next one to read.
+bool write_pipeline_cache_file(const std::filesystem::path& path, const std::uint8_t* data, std::size_t size) {
+    std::filesystem::path partial = path;
+    partial += L".partial." + std::to_wstring(GetCurrentProcessId());
+    const HANDLE file = CreateFileW(partial.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                                    nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    while (ok && size > 0) {
+        const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(size, 16u << 20));
+        DWORD written = 0;
+        ok = WriteFile(file, data, chunk, &written, nullptr) != 0 && written == chunk;
+        data += chunk;
+        size -= chunk;
+    }
+    if (ok) ok = FlushFileBuffers(file) != 0;
+    CloseHandle(file);
+    if (ok) ok = MoveFileExW(partial.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    if (!ok) DeleteFileW(partial.c_str());
+    return ok;
+}
+
+// Removes partial files a killed run left behind. write_pipeline_cache_file opens its partial with share mode 0,
+// so the partial of a write in flight in another live process cannot be opened for deletion and is left alone.
+void sweep_pipeline_cache_partials(const std::filesystem::path& path) {
+    std::filesystem::path pattern = path;
+    pattern += L".partial.*";
+    WIN32_FIND_DATAW found{};
+    const HANDLE search = FindFirstFileW(pattern.c_str(), &found);
+    if (search == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            DeleteFileW((path.parent_path() / found.cFileName).c_str());
+    } while (FindNextFileW(search, &found));
+    FindClose(search);
 }
 
 // A corpus cache may be several GiB. Keep the read-only view alive through vkCreatePipelineCache
@@ -597,7 +637,12 @@ struct DeviceState {
     bool uma = false;
     recity::cached_pso::Identity pso_identity;  // what GetCachedBlob records and CachedPSO is checked against
     std::once_flag pipeline_cache_once;
+    std::once_flag pipeline_cache_saver_once;
     VkPipelineCache pipeline_cache_handle = VK_NULL_HANDLE;
+    // Pipelines created since the last write of pipeline_cache.bin, consumed by the saver below.
+    std::atomic<std::uint32_t> pipelines_since_save{0};
+    std::atomic<bool> pipeline_cache_saver_stop{false};
+    std::mutex pipeline_cache_saver_mutex;  // ~Device() takes it to wait out a save in flight
 
     VkPipelineCache pipeline_cache() {
         std::call_once(pipeline_cache_once, [this] {
@@ -610,7 +655,70 @@ struct DeviceState {
                 pipeline_cache_handle = VK_NULL_HANDLE;
         });
         // Without EXTERNALLY_SYNCHRONIZED_BIT the driver synchronizes concurrent pipeline creation using this cache.
+        if (pipeline_cache_handle)
+            std::call_once(pipeline_cache_saver_once, [this] { start_pipeline_cache_saver(); });
         return pipeline_cache_handle;
+    }
+
+    // Called after a pipeline creation succeeds: the cache now holds something pipeline_cache.bin does not.
+    void note_pipeline_created() { pipelines_since_save.fetch_add(1, std::memory_order_relaxed); }
+
+    // The driver takes minutes on the largest ray-tracing pipelines and a run often ends before the boot finishes,
+    // so the cache is written to pipeline_cache.bin (where the seed is read from) every few seconds while it has
+    // new pipelines: the next run then starts with them. Pipeline creation uses the cache internally synchronized
+    // and vkGetPipelineCacheData has no external synchronization requirement, so the snapshot needs no lock.
+    void start_pipeline_cache_saver() {
+        try {
+            const std::filesystem::path path = pipeline_cache_path();
+            if (!path.empty()) sweep_pipeline_cache_partials(path);
+            std::thread([this] {
+                for (;;) {
+                    std::this_thread::sleep_for(std::chrono::seconds(10));
+                    if (pipeline_cache_saver_stop.load(std::memory_order_acquire)) return;
+                    if (pipelines_since_save.exchange(0, std::memory_order_relaxed) == 0) continue;
+                    if (!save_pipeline_cache()) pipelines_since_save.fetch_add(1, std::memory_order_relaxed);
+                }
+            }).detach();
+        } catch (...) {
+            // No thread: the cache still seeds and works, it is just not written back.
+        }
+    }
+
+    bool save_pipeline_cache() {
+        try {
+            std::lock_guard lock(pipeline_cache_saver_mutex);
+            if (pipeline_cache_saver_stop.load(std::memory_order_acquire)) return false;
+            return save_pipeline_cache_once();
+        } catch (...) {
+            return false;  // allocation failed: try again at the next wake
+        }
+    }
+
+    bool save_pipeline_cache_once() {
+        const auto& vk = context->vk;
+        const VkPipelineCache cache = pipeline_cache();
+        if (!cache || !vk.vkGetPipelineCacheData) return false;
+        std::vector<std::uint8_t> data;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            std::size_t size = 0;
+            if (vk.vkGetPipelineCacheData(info.device, cache, &size, nullptr) != VK_SUCCESS || size < 32) return false;
+            data.resize(size);
+            const VkResult result = vk.vkGetPipelineCacheData(info.device, cache, &size, data.data());
+            if (result == VK_SUCCESS) {
+                data.resize(size);
+                break;
+            }
+            if (result != VK_INCOMPLETE || attempt == 2) return false;  // grew between the two calls: ask again
+        }
+        const std::filesystem::path path = pipeline_cache_path();
+        if (path.empty() || !write_pipeline_cache_file(path, data.data(), data.size())) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed))
+                std::fprintf(stderr, "[rt] d3d12: could not write pipeline_cache.bin\n");
+            return false;
+        }
+        std::fprintf(stderr, "[rt] d3d12: saved %zu bytes with new pipelines to pipeline_cache.bin\n", data.size());
+        return true;
     }
 
     QueueClock clock;  // what every queue's GetClockCalibration uses
@@ -4061,6 +4169,7 @@ public:
         if (vk.vkCreateComputePipelines(dev, device_.pipeline_cache(), 1, &pipeline_info, nullptr, &pipeline_.pipeline) !=
             VK_SUCCESS)
             return E_FAIL;
+        device_.note_pipeline_created();
 
         // The code base: shaders read constant tables embedded in their own program through s_getpc_b64. The
         // translator's code offsets are into the bytes the key hashes (the FSSM blob, or the kind-6 program).
@@ -4178,6 +4287,7 @@ private:
         if (device_.context->vk.vkCreateGraphicsPipelines(device_.info.device, device_.pipeline_cache(), 1,
                                                           &info, nullptr, &pipeline) != VK_SUCCESS)
             return VK_NULL_HANDLE;
+        device_.note_pipeline_created();
         return pipeline;
     }
 
@@ -5471,6 +5581,8 @@ public:
     }
 
     ~Device() override {
+        state_.pipeline_cache_saver_stop.store(true, std::memory_order_release);
+        { std::lock_guard lock(state_.pipeline_cache_saver_mutex); }  // wait out a save in flight
         if (state_.context) {
             {
                 std::lock_guard lock(state_.context->submit_mutex());
