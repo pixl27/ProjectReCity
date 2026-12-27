@@ -532,6 +532,52 @@ def _decode_one(code: bytes, pc: int, wave32: bool, mcpu: str) -> tuple[dict | N
                 return None, 4
             name, spec = entry
             mods = []
+            if is_dpp16 or is_dpp8:
+                # VOPC with DPP (src0 field 250 = DPP16, 233/234 = DPP8; the 8-byte form gfx11 decodes and the
+                # game's gfx1013 pipeline-library shaders use): the next word carries the DPP controls in the
+                # VOP2 DPP layout, and the destination is VCC (what _vcc_operand gives).
+                if not need(8):
+                    return None, 4
+                w1 = struct.unpack_from("<I", code, pc + 4)[0]
+                src0_reg = w1 & 0xFF
+                op_name = name + "_dpp"
+                s0 = _vreg(src0_reg, 1)
+                s1 = _vreg(vsrc1, 1)
+                if is_dpp16:
+                    ctrl = (w1 >> 8) & 0x1FF
+                    fi = (w1 >> 18) & 1
+                    bc = (w1 >> 19) & 1
+                    neg0 = bool((w1 >> 20) & 1)
+                    abs0 = bool((w1 >> 21) & 1)
+                    neg1 = bool((w1 >> 22) & 1)
+                    abs1 = bool((w1 >> 23) & 1)
+                    bank_m = (w1 >> 24) & 0xF
+                    row_m = (w1 >> 28) & 0xF
+                    s0["neg"], s0["abs"] = neg0, abs0
+                    s1["neg"], s1["abs"] = neg1, abs1
+                    mods.append(_format_dpp16_ctrl(ctrl))
+                    mods.append(f"row_mask:0x{row_m:x}")
+                    mods.append(f"bank_mask:0x{bank_m:x}")
+                    if bc:
+                        mods.append("bound_ctrl:1")
+                    if fi:
+                        mods.append("fi:1")
+                else:
+                    lanes = [(w1 >> (8 + 3 * i)) & 7 for i in range(8)]
+                    mods.append(f"dpp8:[{','.join(str(x) for x in lanes)}]")
+                    if src0 == 234:
+                        mods.append("fi:1")
+                args = []
+                for fn, nr, _ in spec:
+                    w = _width(nr, wave32)
+                    if fn == "VCC":
+                        if not name.startswith("v_cmpx_"):
+                            args.append(_vcc_operand(wave32))
+                    elif fn == "SRC0":
+                        args.append(s0)
+                    elif fn == "VSRC1":
+                        args.append(s1)
+                return finish(op_name, args, mods, 8)
             if is_sdwa:
                 if not need(8):
                     return None, 4

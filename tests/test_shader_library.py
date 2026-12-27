@@ -133,6 +133,13 @@ class Parse(unittest.TestCase):
         self.assertEqual(sl.blob(b, lib, 4), b"POSITION\0")
         self.assertEqual(lib["digest"], {0: {D_PS}, 1: {D_VS}, 2: {D_MS}, 3: {D_CS}})
 
+    def test_code_range_two_group_prologue(self):
+        # Two 12-byte VOP3 opcode-0x180 groups: 50 of the library's compute programs start this way.
+        two = struct.pack("<III", 0xD5801111, 0x03FE0100, 0x00000AC0) * 2
+        code = two + V_MOV * 2 + ENDPGM
+        self.assertEqual(sl.code_range(code), (24, 24 + 8 + 4))
+        self.assertEqual(sl.code_range(V_MOV * 2 + ENDPGM), (0, 8 + 4))
+
     def test_stage_digest(self):
         self.assertEqual(sl.stage_digest(layout_blob(2, D_PS, 4)), D_PS)
         self.assertEqual(sl.stage_digest(layout_blob(3, D_CS, 0)), D_CS)

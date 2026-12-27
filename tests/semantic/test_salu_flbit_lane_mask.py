@@ -54,6 +54,10 @@ def ff1(x):
     return (x & -x).bit_length() - 1 if x else M32
 
 
+def flbit_b64(x):
+    return M32 if x == 0 else 64 - x.bit_length()
+
+
 def mask_words(lanes, mul, add, mask):
     m = sum(1 << l for l in range(lanes) if ((l * mul + add) & mask) == 0)
     return m & M32, m >> 32
@@ -69,6 +73,17 @@ def program(lanes, reg, mul, add, mask):
              f"s_flbit_i32_b32 s6, {reg}", f"s_flbit_i32 s7, {reg}", f"s_ff1_i32_b32 s8, {reg}",
              "v_lshlrev_b32_e32 v22, 2, v1"] +
             store("s6", 0) + store("s7", 256) + store("s8", 512) + ["s_endpgm"])
+
+
+def program64(lanes, mul, add, mask):
+    def store(d, at):
+        return [f"v_mov_b32_e32 v20, {d}", f"v_add_nc_u32_e32 v21, {at}, v22",
+                "buffer_store_dword v20, v21, s[0:3], 0 offen"]
+
+    return (["v_mbcnt_lo_u32_b32 v1, -1, 0"] + (["v_mbcnt_hi_u32_b32 v1, -1, v1"] if lanes == 64 else []) +
+            [f"v_mad_u32_u24 v3, v1, {mul}, {add}", f"v_and_b32_e32 v3, {mask}, v3",
+             "v_cmp_eq_u32_e32 vcc, 0, v3", "s_flbit_i32_b64 s6, vcc", "v_lshlrev_b32_e32 v22, 2, v1"] +
+            store("s6", 0) + ["s_endpgm"])
 
 
 def run(spv, lanes):
@@ -103,6 +118,19 @@ class FlbitOfLaneMask(unittest.TestCase):
 
     def test_wave64_vcc_hi(self):
         self.check(64, "vcc_hi")
+
+    def test_s_flbit_i32_b64_of_vcc_mask(self):
+        # The 64-bit form of the same instruction over the whole VCC pair: the zeros above the highest set lane.
+        for lanes in (32, 64):
+            for mul, add, mask in CASES:
+                with self.subTest(lanes=lanes, case=(mul, add, mask)):
+                    lo, hi = mask_words(lanes, mul, add, mask)
+                    word = ((hi << 32) | lo) if lanes == 64 else lo
+                    spv = support.translate_lines("cs_flbit_mask64", program64(lanes, mul, add, mask),
+                                                  fssm=fssm(lanes))
+                    memory = run(spv, lanes)
+                    for lane in range(lanes):
+                        self.assertEqual(memory[4 * lane], flbit_b64(word), f"lane {lane}")
 
 
 if __name__ == "__main__":

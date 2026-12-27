@@ -191,6 +191,28 @@ class Rdna2DecodeUnitTests(unittest.TestCase):
         info64 = rdna2_decode.decode_bytes(words(w_cmp), wave32=False)
         self.assertEqual(info64["insns"][0]["args"][0]["t"], "vcc")
 
+    def test_vopc_dpp16_and_dpp8(self):
+        # VOPC with DPP: src0 field 250 (DPP16) or 233 (DPP8) makes the VOPC e32 word an 8-byte form whose next
+        # word is the VOP2 DPP16 layout (src0 in bits 0-7); the destination is VCC. gfx11 decodes it and the game's
+        # gfx1013 pipeline-library shaders use it; llvm-mc's gfx1013 table rejects it.
+        w_dpp = (0x3E << 25) | (4 << 17) | (13 << 9) | 250             # v_cmp_gt_f32, vsrc1=v13, DPP16 marker
+        w1 = (0xF << 28) | (0xF << 24) | (1 << 19) | (0xB1 << 8) | 13  # row/bank 0xf, bound_ctrl, quad_perm 0xb1
+        ins = rdna2_decode.decode_bytes(words(w_dpp, w1), wave32=True)["insns"][0]
+        self.assertEqual(ins["op"], "v_cmp_gt_f32_dpp")
+        self.assertEqual(ins["args"][0]["t"], "vcc_lo")
+        self.assertEqual([a["r"] for a in ins["args"][1:]], [13, 13])
+        self.assertEqual(ins["mods"], ["quad_perm:[1,0,3,2]", "row_mask:0xf", "bank_mask:0xf", "bound_ctrl:1"])
+        self.assertEqual(ins["enc"], "fa1a087c0db108ff")
+        self.assertEqual(rdna2_decode.decode_bytes(words(w_dpp, w1), wave32=False)["insns"][0]["args"][0]["t"], "vcc")
+        # DPP8 (233): the eight 3-bit lane selectors start at bit 8 of the second word.
+        lanes = [4, 5, 6, 7, 0, 1, 2, 3]
+        w_dpp8 = (0x3E << 25) | (4 << 17) | (20 << 9) | 233
+        w1d = 20 | sum(v << (8 + 3 * i) for i, v in enumerate(lanes))
+        ins8 = rdna2_decode.decode_bytes(words(w_dpp8, w1d), wave32=True)["insns"][0]
+        self.assertEqual(ins8["op"], "v_cmp_gt_f32_dpp")
+        self.assertEqual(ins8["mods"], ["dpp8:[4,5,6,7,0,1,2,3]"])
+        self.assertEqual([a["r"] for a in ins8["args"][1:]], [20, 20])
+
     def test_vop3p_dot4_i8_with_opsel_that_llvm_mc_rejects(self):
         # Raw RDNA2 hardware-measured word from docs/fspx.md & tests/semantic/test_alu_dot4_i8.py:
         # 0xCC165008 0x0C0E0501 = v_dot4_i32_i8 v8, v1, v2, v3 op_sel:[0,1,0] op_sel_hi:[1,0,1]

@@ -1944,10 +1944,21 @@ class Gen:
             self.emit(f"OpStore %active {a3}")
             self.uses_active = True
         elif dst["k"] == "special" and dst["t"] in ("vcc", "vcc_lo"):
+            if self.dpp_guard is not None:
+                # DPP lanes outside the write mask (row_mask, bank_mask, an invalid source) keep their old bit.
+                old, m = self.tmp(), self.tmp()
+                self.emit(f"{old} = OpLoad %uint %vcc")
+                self.emit(f"{m} = OpSelect %uint {self.dpp_guard} {r} {old}")
+                r = m
             self.emit(f"OpStore %vcc {r}")
         elif dst["k"] == "special" and dst["t"] == "vcc_hi":
             # In wave32 VCC_HI is an ordinary 32-bit scalar data register (s_nor_b32 reads it as a number); in
             # wave64 it is the upper half of the VCC lane mask.
+            if self.dpp_guard is not None:
+                old, m = self.tmp(), self.tmp()
+                self.emit(f"{old} = OpLoad %uint {'%vcc' if self.wave64 else '%vcc_hi'}")
+                self.emit(f"{m} = OpSelect %uint {self.dpp_guard} {r} {old}")
+                r = m
             if self.wave64:
                 self.put_mask(dst, r, "hi")
             self.emit(f"OpStore %vcc_hi {r}")
@@ -7215,7 +7226,14 @@ class Gen:
         args = [dict(a) for a in ins["args"]]
         if len(args) < 2:
             raise Unsupported("DPP operands")
-        if args[0].get("k") != "vgpr" or args[0].get("n", 1) != 1:
+        if base_op(ins["op"]).startswith(("v_cmp_", "v_cmpx_")):
+            # VOPC with DPP (the 8-byte form gfx11 decodes and the game's library shaders use): src0 is shuffled
+            # like a VOP1/VOP2 source and the destination is VCC. v_cmpx has no destination operand here.
+            if base_op(ins["op"]).startswith("v_cmpx_"):
+                raise Unsupported("DPP v_cmpx")
+            if args[0].get("k") != "special" or args[0].get("t") not in ("vcc", "vcc_lo"):
+                raise Unsupported("DPP destination")
+        elif args[0].get("k") != "vgpr" or args[0].get("n", 1) != 1:
             raise Unsupported("DPP destination")
         if args[1].get("n", 1) != 1:
             raise Unsupported("DPP 64-bit source")
@@ -8334,12 +8352,12 @@ class Gen:
         elif op in ("s_flbit_i32_b64", "s_flbit_i32_i64"):
             # Leading-bit count of a 64-bit value, from bit 63 down: b64 counts the zeros before the first 1; i64
             # counts the bits before the first one that differs from the sign bit (b64 of ~S0 when S0 < 0). -1 when
-            # there is none (0, and for i64 also -1). SCC is not written. The pair is 64-bit data (as for
-            # s_lshl_b64); a lane-mask source stays Unsupported (#210).
+            # there is none (0, and for i64 also -1). SCC is not written. A lane-mask source is the wave's 64 real
+            # bits (wave_mask: the highest active lane), as for the b32 form; anything else is a 64-bit value.
             x = a[1]
             if self.holds_lane_mask(x):
-                raise Unsupported(op + " of a lane mask")
-            if x["k"] == "sgpr" and x.get("n") == 2:
+                lo, hi = self.wave_mask(x)
+            elif x["k"] == "sgpr" and x.get("n") == 2:
                 lo, hi = self.load_reg("sgpr", x["r"]), self.load_reg("sgpr", x["r"] + 1)
             elif x["k"] == "imm":
                 v = x["v"] & 0xFFFFFFFFFFFFFFFF
@@ -12417,7 +12435,9 @@ class Gen:
             (n == 2 and d["k"] == "special" and d["t"] == "vcc")
         slist_dst = d["k"] == "slist" and len(d["r"]) == n
         base_slots = (list(range(base["r"], base["r"] + base.get("n", 1))) if base["k"] == "sgpr"
-                      else list(base["r"]) if base["k"] == "slist" else None)
+                      else list(base["r"]) if base["k"] == "slist"
+                      else ["vcc_lo", "vcc_hi"] if base["k"] == "special" and base.get("t") == "vcc"
+                      else None)
         if (d["k"] != "sgpr" and not single_special and not slist_dst) or base_slots is None:
             raise Unsupported(f"{op} operands {d.get('t', d['k'])} {base.get('t', base['k'])}")
 
@@ -18002,9 +18022,8 @@ def translate(path):
             break
         if g.emulate_inline:
             assert not g.x_marks, "wave64 emulation: unexpected x_split in inline block"
-            if plan is not None and n in plan["sync_free_blocks"]:
-                assert not any("OpControlBarrier" in l for l in g.body), \
-                    "wave64 emulation: unexpected OpControlBarrier in sync-free multi-wave block"
+            if plan is not None and n in plan["sync_free_blocks"] and any("OpControlBarrier" in l for l in g.body):
+                raise Unsupported("wave64 emulation: unexpected OpControlBarrier in sync-free multi-wave block")
         lines = [l.strip() for l in g.body]
         if g.x_marks:
             cuts = [0] + [i for i, _ in g.x_marks] + [len(lines)]
