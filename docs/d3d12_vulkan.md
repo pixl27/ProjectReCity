@@ -2083,6 +2083,8 @@ The trace will enumerate them.
 - **Streams:** `CreatePipelineState` parses the stream in the d3dx12.h layout: a subobject type, then its
   description at that description's alignment, each subobject pointer-aligned.
   - Every type up to `RASTERIZER2` is read.
+  - Console device slot 86 streams number the mesh shader subobject 24 and the amplification shader 25, the reverse
+    of the PC enum; the proxy's slot-86 handler swaps them while walking the stream (`create_console_pipeline_state_handler`).
   - Missing subobjects take the runtime's defaults: depth test on with `LESS`, back-face culling, no blending, sample
     mask `0xFFFFFFFF`, one sample.
   - The stream becomes the same descriptions `CreateGraphicsPipelineState` and `CreateComputePipelineState` take, so

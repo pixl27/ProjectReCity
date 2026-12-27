@@ -150,6 +150,7 @@ const char* slot_name(unsigned slot) {
         case 78: return "Xbox SetFrameIntervalX";
         case 79: return "Xbox ScheduleFrameEventX";
         case 80: return "Xbox WaitFrameEventX";
+        case 86: return "Xbox CreatePipelineState (stream -> PC CreatePipelineState, PC slot 47)";
         case 133: return "Xbox CreatePlacedResourceX (a buffer on the title's pages)";
         default: return "forwarded";
     }
@@ -1581,6 +1582,8 @@ static bool readable_range(const void* ptr, std::size_t bytes) {
 
 // Registered by the Vulkan device (set_console_descriptor_heap_handler); this file is also built without it.
 std::atomic<ConsoleDescriptorHeapHandler> g_console_descriptor_heap{nullptr};
+// Same for the console pipeline-state stream enum of slot 86.
+std::atomic<ConsolePipelineStateHandler> g_console_pipeline_state{nullptr};
 
 HRESULT proxy_create_descriptor_heap(DeviceProxy* self, const D3D12_DESCRIPTOR_HEAP_DESC* desc, const IID* riid,
                                      void** out) {
@@ -1860,6 +1863,28 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         return hr_to_u64(proxy_create_compute_pipeline_from_native_code(
             self, reinterpret_cast<const void*>(a1), reinterpret_cast<const IID*>(a2),
             reinterpret_cast<void**>(a3)));
+    } else if constexpr (Slot == 86) {
+        // Console device slot 86: CreatePipelineState(const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**).
+        // Console streams number the mesh shader subobject 24 and the amplification shader 25; the Vulkan device
+        // registers a handler that parses them with that enum (set_console_pipeline_state_handler). With none
+        // registered the stream is forwarded to the PC device's CreatePipelineState (slot 47) unchanged.
+        note_slot(86);
+        if (a3) *reinterpret_cast<void**>(a3) = nullptr;
+        const auto* desc = reinterpret_cast<const D3D12_PIPELINE_STATE_STREAM_DESC*>(a1);
+        const auto* riid = reinterpret_cast<const IID*>(a2);
+        auto** out = reinterpret_cast<void**>(a3);
+        if (!desc || !riid) return hr_to_u64(E_POINTER);
+        const ConsolePipelineStateHandler handler = g_console_pipeline_state.load(std::memory_order_acquire);
+        if (handler) return hr_to_u64(handler(self->real, desc, riid, out));
+        if (self->slot_count <= 47) return hr_to_u64(refuse_beyond_device(86, self->slot_count));
+        if (!out) {
+            using NullFn = HRESULT(WINAPI*)(ID3D12Device*, const D3D12_PIPELINE_STATE_STREAM_DESC*, const IID*, void**);
+            return hr_to_u64(reinterpret_cast<NullFn>(self->real_vtable[47])(self->real, desc, riid, nullptr));
+        }
+        using CreatePipelineFn = HRESULT(WINAPI*)(ID3D12Device*, const D3D12_PIPELINE_STATE_STREAM_DESC*,
+                                                  const IID*, void**);
+        auto fn = reinterpret_cast<CreatePipelineFn>(self->real_vtable[47]);
+        return hr_to_u64(fn(self->real, desc, riid, out));
     } else if constexpr (Slot == 133) {
         return hr_to_u64(proxy_create_placed_resource_x(self, reinterpret_cast<void*>(a1),
                                                         reinterpret_cast<const D3D12_RESOURCE_DESC*>(a2),
@@ -2054,6 +2079,10 @@ void set_console_descriptor_heap_handler(ConsoleDescriptorHeapHandler handler) {
     g_console_descriptor_heap.store(handler, std::memory_order_release);
 }
 
+void set_console_pipeline_state_handler(ConsolePipelineStateHandler handler) {
+    g_console_pipeline_state.store(handler, std::memory_order_release);
+}
+
 ID3D12Device* device_proxy_real_device(const void* device) {
     if (!is_device_proxy(device)) return nullptr;
     return static_cast<const DeviceProxy*>(device)->real;
@@ -2062,7 +2091,7 @@ ID3D12Device* device_proxy_real_device(const void* device) {
 bool device_slot_overridden(unsigned slot) {
     if (slot <= 2 || slot == 8 || slot == 9 || slot == 14 || slot == 31 || slot == 32 || slot == 34 || slot == 35 ||
         slot == 36 || slot == 45 || slot == 46 || slot == 50 || slot == 62 || slot == 67 ||
-        slot == 75 || slot == 76 || slot == 133)
+        slot == 75 || slot == 76 || slot == 86 || slot == 133)
         return true;
     const XboxDeviceSlotRoutes& routes = xbox_device_slot_routes();
     return slot == routes.frame_interval || slot == routes.schedule_event || slot == routes.wait_event ||

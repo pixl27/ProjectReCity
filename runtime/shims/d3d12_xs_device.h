@@ -117,11 +117,19 @@ using ConsoleDescriptorHeapHandler = HRESULT (*)(ID3D12Device* real, const D3D12
                                                  std::uint64_t console_size, REFIID riid, void** out);
 void set_console_descriptor_heap_handler(ConsoleDescriptorHeapHandler handler);
 
+// Slot 86 is the console CreatePipelineState over a D3D12_PIPELINE_STATE_STREAM_DESC. Console streams number the
+// mesh shader subobject 24 and the amplification shader 25 (the reverse of the PC enum), so the Vulkan device
+// registers a handler that parses the stream with that enum (rt::d3d12::create_console_pipeline_state). With none
+// registered, the stream is forwarded to the PC device's CreatePipelineState (slot 47) as it is.
+using ConsolePipelineStateHandler = HRESULT (*)(ID3D12Device* real, const D3D12_PIPELINE_STATE_STREAM_DESC* desc,
+                                                const IID* riid, void** out);
+void set_console_pipeline_state_handler(ConsolePipelineStateHandler handler);
+
 // True for slots the proxy handles itself rather than forwarding verbatim: IUnknown (0-2), 8 and 75 (queue
 // proxies), 9 (allocator proxies), 14, 31/34/35/45/46/50 (proxies unwrapped), 32 and 36 (fence proxies), 48/73 and
-// 78/79/80 (the Xbox slots above, at their configured indices), 62, 67 and 76. Slot 10 is intentionally false: the
-// measured 9/10 handle conversion is on the heap proxy, and device slot 9 is CreateCommandAllocator, which the proxy
-// handles for the allocator proxy.
+// 78/79/80 (the Xbox slots above, at their configured indices), 62, 67, 76 and 86. Slot 10 is intentionally false:
+// the measured 9/10 handle conversion is on the heap proxy, and device slot 9 is CreateCommandAllocator, which the
+// proxy handles for the allocator proxy.
 bool device_slot_overridden(unsigned slot);
 
 // Queue and fence proxies created by device slots 8/75 and 36. The real_* accessors return the wrapped object

@@ -444,6 +444,38 @@ int check_levels() {
             EXPECT(xs::device_slot_overridden(133));
         }
 
+        // 86: console CreatePipelineState over a pipeline state stream. With the Vulkan layer's handler registered,
+        // the descriptor, IID and out pointer reach it with the real device.
+        {
+            static void* seen_real = nullptr;
+            static const D3D12_PIPELINE_STATE_STREAM_DESC* seen_desc = nullptr;
+            static GUID seen_iid{};
+            static void* seen_out = nullptr;
+            const xs::ConsolePipelineStateHandler handler =
+                [](ID3D12Device* real_device, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, const IID* iid,
+                   void** out) -> HRESULT {
+                seen_real = real_device;
+                seen_desc = desc;
+                seen_iid = *iid;
+                seen_out = out;
+                *out = reinterpret_cast<void*>(0x8600);
+                return S_OK;
+            };
+            xs::set_console_pipeline_state_handler(handler);
+            D3D12_PIPELINE_STATE_STREAM_DESC stream_desc{};
+            stream_desc.SizeInBytes = sizeof(stream_desc);
+            stream_desc.pPipelineStateSubobjectStream = &stream_desc;
+            const GUID pipeline_iid = __uuidof(ID3D12PipelineState);
+            void* pipeline = nullptr;
+            const HRESULT r86 = hr_of(raw(device, 86, word(&stream_desc), word(&pipeline_iid), word(&pipeline)));
+            xs::set_console_pipeline_state_handler(nullptr);
+            EXPECT(r86 == S_OK && pipeline == reinterpret_cast<void*>(0x8600));
+            EXPECT(seen_real == xs::device_proxy_real_device(device) && seen_desc == &stream_desc &&
+                   seen_out == &pipeline);
+            EXPECT(std::memcmp(&seen_iid, &pipeline_iid, sizeof(GUID)) == 0);
+            EXPECT(xs::device_slot_overridden(86));
+        }
+
         // 133 with a pages hook (set_placed_at_va_pages_hook): a buffer's range [va, va + width) is handed to it
         // before the handler runs; a texture is not; a hook that fails still leaves the call to the handler.
         {

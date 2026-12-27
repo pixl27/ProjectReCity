@@ -103,6 +103,15 @@ mapper (#5378) or an imported host allocation.
 The proxy's slot table must also be longer than the title's highest slot. A shorter table leaves a null pointer,
 not an `E_NOTIMPL`.
 
+### 3.5 Device slot 86 creates stream pipeline states
+
+Xbox device slot 86 is `CreatePipelineState(const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**)`: the title
+passes the descriptor, IID and out pointer in the first three argument registers. The stream uses the console
+subobject enum, which numbers the mesh shader subobject 24 and the amplification shader 25 (the reverse of the PC
+enum: the type-24 payloads carry a mesh shader). The proxy asks the Vulkan device through
+`set_console_pipeline_state_handler` to parse the stream with that enum; with no handler (a PC device) it forwards
+to slot 47, `ID3D12Device2::CreatePipelineState`, unchanged.
+
 ## 4. What this does not show
 
 These are one run's first failures, not a list of what is missing. Every stand-in above is local and untested
