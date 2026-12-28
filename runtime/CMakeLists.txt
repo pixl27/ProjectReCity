@@ -2768,6 +2768,16 @@ if(TARGET Vulkan::Headers)
       add_test(NAME d3d12_pso_validation COMMAND d3d12_pso_validation_test)
       set_tests_properties(d3d12_pso_validation PROPERTIES SKIP_RETURN_CODE 77
                            FAIL_REGULAR_EXPRESSION "Validation Error;VUID-")
+      # Console depth format family 118-120, depth-bounds stream subobjects and 3D UAV views.
+      add_executable(d3d12_console_depth_uav_test test/d3d12_console_depth_uav_test.cpp ${RECITY_TEST_PS}
+                     ${RECITY_TEST_VS_FULLSCREEN})
+      target_link_libraries(d3d12_console_depth_uav_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+      target_compile_definitions(d3d12_console_depth_uav_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
+                                 RECITY_TEST_PS_SPV="${RECITY_TEST_PS}"
+                                 RECITY_TEST_VS_FULLSCREEN_SPV="${RECITY_TEST_VS_FULLSCREEN}")
+      target_compile_options(d3d12_console_depth_uav_test PRIVATE /W4 /permissive- /utf-8)
+      add_test(NAME d3d12_console_depth_uav COMMAND d3d12_console_depth_uav_test)
+      set_tests_properties(d3d12_console_depth_uav PROPERTIES SKIP_RETURN_CODE 77)
       # Conservative raster Tier 1, with geometric coverage bounds and host D3D12 references.
       set(RECITY_CONSERVATIVE_VS ${CMAKE_CURRENT_BINARY_DIR}/generated/vs_conservative.spv)
       set(RECITY_CONSERVATIVE_PS ${CMAKE_CURRENT_BINARY_DIR}/generated/ps_conservative.spv)
