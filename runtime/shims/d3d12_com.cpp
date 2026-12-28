@@ -1325,6 +1325,10 @@ private:
             compute_pipeline_ = 0;  // the deferred compile failed; record nothing to dispatch
             return;
         }
+        if (graphics_pipeline_ && !ensure_graphics_pipeline_ready(state)) {
+            graphics_pipeline_ = 0;  // the deferred compile failed; record nothing to draw
+            return;
+        }
         if (state && !compute_pipeline_ && !graphics_pipeline_)
             stub("ID3D12GraphicsCommandList::SetPipelineState(pipeline from another device)");
     }
