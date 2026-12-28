@@ -2066,7 +2066,8 @@ Pipeline creation:
   same way without retrying, and the list records no pipeline for the draw or dispatch. Smaller compute pipelines
   are built at creation as before.
 - Graphics pipelines with a stage over 512 KiB of SPIR-V are deferred the same way: not built in the pipeline
-  state's creation, built on the first `SetPipelineState` that binds it, through the same gate. The retail title
+  state's creation, built on the first `SetPipelineState` that binds it, through the same gate, with a failed
+  compile logged once and later binds failing the same way without retrying. The retail title
   precompiles its weather, studio and shadow shader permutations on job workers at load: their pixel stages are
   0.6-1.6 MB and took 4-69 s each on an RTX 3060 (median 7.6 s between 512 KiB and 1 MiB, 11.6 s between 1 and
   2 MiB), a batch that held the loading job for minutes and climbed toward 20 GB of host memory. Stages under

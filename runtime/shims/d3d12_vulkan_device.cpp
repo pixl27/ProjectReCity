@@ -4244,13 +4244,18 @@ public:
     }
 
     // Builds a deferred graphics pipeline the first time a command list binds it; smaller pipelines are already built.
+    // A compile that fails is recorded once (deferred_result_) and later binds return the failure without retrying.
     HRESULT ensure_graphics_compiled() {
-        if (!graphics_deferred_.load(std::memory_order_acquire)) return S_OK;
+        if (!graphics_deferred_.load(std::memory_order_acquire)) return deferred_result_.load(std::memory_order_relaxed);
         std::lock_guard lock(compile_mutex_);
-        if (!graphics_deferred_.load(std::memory_order_relaxed)) return S_OK;
+        if (!graphics_deferred_.load(std::memory_order_relaxed)) return deferred_result_.load(std::memory_order_relaxed);
         const LargeCompileSlot large_compile(device_.large_compile_gate, true);
         const VkPipeline built = build(0);
         if (!built) {
+            // The deferred compile failed: remember the result and clear the pending flag so later binds fail
+            // immediately (the failure is logged once) instead of retrying the driver compile on every bind.
+            deferred_result_.store(E_FAIL, std::memory_order_relaxed);
+            graphics_deferred_.store(false, std::memory_order_release);
             std::fprintf(stderr, "[rt] d3d12: deferred graphics pipeline %s failed to compile (%zu bytes)\n",
                          deferred_graphics_name_.c_str(), deferred_graphics_bytes_);
             return E_FAIL;
