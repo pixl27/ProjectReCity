@@ -2062,7 +2062,9 @@ Pipeline creation:
   minutes and 21 GB on an RTX 3060), and a loader worker sitting there holds the pool permits a boot job waits
   on. Their shader module and layout are made at creation and the pipeline is built on the first
   `SetPipelineState` that binds it, one at a time through a device-wide gate; a PSO that is created but never
-  bound compiles nothing. Smaller compute pipelines are built at creation as before.
+  bound compiles nothing. A deferred compile that fails is logged once and remembered: every later bind fails the
+  same way without retrying, and the list records no pipeline for the draw or dispatch. Smaller compute pipelines
+  are built at creation as before.
   The offline checker matches the runtime's layout and subgroup request for compute shaders with no descriptor
   bindings and the standard 144-byte push-constant range.
   `GetCachedBlob` records the vendor, device, driver version, `pipelineCacheUUID` and a SHA-256 of the description

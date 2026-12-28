@@ -4204,10 +4204,11 @@ public:
     }
 
     // Builds a deferred compute pipeline the first time a command list binds it; smaller pipelines are already built.
+    // A compile that fails is recorded once (deferred_result_) and later binds return the failure without retrying.
     HRESULT ensure_compute_compiled() {
-        if (!deferred_compile_.load(std::memory_order_acquire)) return S_OK;
+        if (!deferred_compile_.load(std::memory_order_acquire)) return deferred_result_.load(std::memory_order_relaxed);
         std::lock_guard lock(compile_mutex_);
-        if (!deferred_compile_.load(std::memory_order_relaxed)) return S_OK;
+        if (!deferred_compile_.load(std::memory_order_relaxed)) return deferred_result_.load(std::memory_order_relaxed);
         auto& vk = device_.context->vk;
         const VkDevice dev = device_.info.device;
         VkComputePipelineCreateInfo pipeline_info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -4235,7 +4236,11 @@ public:
     }
 
 private:
+    // The deferred compile failed: remember the result and clear the pending flag so later binds fail immediately
+    // (the failure is logged once) instead of retrying the driver compile on every bind.
     HRESULT compile_failed() {
+        deferred_result_.store(E_FAIL, std::memory_order_relaxed);
+        deferred_compile_.store(false, std::memory_order_release);
         std::fprintf(stderr, "[rt] d3d12: deferred compute pipeline %s failed to compile (%zu bytes)\n",
                      deferred_name_.c_str(), deferred_bytes_);
         return E_FAIL;
@@ -4373,6 +4378,8 @@ private:
     bool is_graphics_ = false;
     // A compute module over DeviceState::kLargeModuleBytes gets its pipeline on first bind (ensure_compute_compiled).
     std::atomic<bool> deferred_compile_{false};
+    // Result of the deferred compile: S_OK while pending or after success, E_FAIL once a compile failed.
+    std::atomic<HRESULT> deferred_result_{S_OK};
     std::mutex compile_mutex_;
     VkPipelineShaderStageCreateInfo deferred_stage_{};
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo deferred_required_size_{};
