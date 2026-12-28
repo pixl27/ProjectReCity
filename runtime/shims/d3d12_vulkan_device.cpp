@@ -148,6 +148,9 @@ std::uint64_t translate_console_descriptor_table(std::uint64_t va, std::uint32_t
         }
         std::uint64_t bytes = std::uint64_t(want) * kDescriptorSize;
         if (bytes > h.size - delta) bytes = h.size - delta;
+        // The V# rewrite walks only whole slots inside the clamped copy: a declared table larger than the heap's
+        // remaining shadow must not read or patch slots past the heap's range in the shared arena.
+        const std::uint32_t slots = static_cast<std::uint32_t>(bytes / kDescriptorSize);
         const auto src = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(va));
         // Copy the title's bytes when they are mapped; an uncommitted page stays zero in the shadow.
         std::uint64_t done = 0;
@@ -176,7 +179,7 @@ std::uint64_t translate_console_descriptor_table(std::uint64_t va, std::uint32_t
         // V# descriptors hold a console VA the shader dereferences as heap_base + base. A base inside this title
         // heap (constant data stored beside its table) is copied into the same offset of the arena shadow and
         // rewritten to the shadow VA; other buffers are left alone.
-        for (std::uint32_t i = 0; i < want; ++i) {
+        for (std::uint32_t i = 0; i < slots; ++i) {
             std::uint8_t* slot = h.shadow + delta + std::size_t(i) * kDescriptorSize;
             std::uint32_t w[4]{};
             std::memcpy(w, slot, sizeof(w));
