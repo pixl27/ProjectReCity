@@ -9,10 +9,10 @@
 [![CI](https://github.com/pixl27/ProjectReCity/actions/workflows/ci.yml/badge.svg)](https://github.com/pixl27/ProjectReCity/actions/workflows/ci.yml)
 [![No game data](https://github.com/pixl27/ProjectReCity/actions/workflows/no-game-data.yml/badge.svg)](https://github.com/pixl27/ProjectReCity/actions/workflows/no-game-data.yml)
 ![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
-![Latest: 2026.12.25.2](https://img.shields.io/badge/latest-2026.12.25.2-brightgreen)
+![Latest: 2026.12.29](https://img.shields.io/badge/latest-2026.12.29-brightgreen)
 
 [Download](#download) · [Tested on](#tested-on) · [Install](#install) · [The launcher](#the-launcher) ·
-[What's new](#whats-new-in-202612252) · [The recompilation](#the-recompilation-toolchain)
+[What's new](#whats-new-in-20261229) · [The recompilation](#the-recompilation-toolchain)
 
 </div>
 
@@ -79,11 +79,26 @@ and above it on foot.
 
 ## Download
 
-**[ReCity 2026.12.25.2](https://github.com/pixl27/ProjectReCity/releases/latest)**: get
-`ReCity-2026.12.25.2-windows.zip` from this repository's Releases, or from
+**[ReCity 2026.12.29](https://github.com/pixl27/ProjectReCity/releases/latest)**: get
+`ReCity-2026.12.29-windows.zip` from this repository's Releases, or from
 [pixl27/recity](https://github.com/pixl27/recity/releases) (mirror:
 [git.gtahub.st/pixl27/recity](https://git.gtahub.st/pixl27/recity/releases), in three parts). Each release lists the
 SHA-256 of its zip and of `larp\ReCityGame.exe`.
+
+## What's new in 2026.12.29
+
+The release is now the build played on 29/12, file for file:
+
+- **Hustler** `hustler_game.dll` de973b82, built from [CoinTosser's `main`](https://git.gtahub.st/pixl27/CoinTosser)
+  (c0ec2077): the fixes of 26-28/12 to ReCity's frame generator inside it (ghosting, blur, glass, the shadows round
+  the character and of the driven car) and chosen ideas of the Darner and Tequila forks, each behind a `LARP_...`
+  switch and credited in its commit.
+- **Two new mods in `mods\`**: [Carnage](https://github.com/pixl27/Carnage) (finishers, dismemberment, blood,
+  slow motion; launcher card *Violence*) and [PaxPayne](https://github.com/pixl27/PaxPayne) (shoot dodges, bullet
+  time).
+- **Ray Reconstruction on** in the release's `launcher.json`, as played.
+
+Not checked on another PC; Carnage and PaxPayne not through whole story missions or long sessions yet.
 
 ## What's new in 2026.12.25.2
 
