@@ -1616,6 +1616,15 @@ The layer's descriptor model:
   while the PC call returns it through a hidden pointer in RDX. A generic sret/IDL thunk must special-case these
   two slots or the handle is garbage. This is a method-level ABI quirk; the heap object is still the public
   `ID3D12DescriptorHeap` interface.
+- **Console-addressed heaps (Xbox slot 14).** The console's `CreateDescriptorHeap` carries a title address and size
+  after the 16-byte PC description; the title checks that the CPU handle equals that address and its shaders
+  dereference descriptors as `heap base + console VA`. The heap keeps that CPU and GPU handle, and gets a shadow
+  range in the arena. `SetGraphicsRootDescriptorTable` / `SetComputeRootDescriptorTable` translate a table VA inside
+  the console range to the matching shadow offset and copy the title's descriptor bytes there first. Buffer V#
+  descriptors whose `BASE_ADDRESS` points inside the heap are rewritten to the same offset of the arena shadow (the
+  constant data beside the table is copied with them), and the rewrites are reapplied after any later copy, because
+  tables and V# buffers overlap in the console heap. In the measured retail boot `fspx/lib_cs_01726` reads its table
+  and V# bases this way; before the shadow those VAs produced a GPU MMU fault (NVRM Xid 13).
 - The bytes written for an image/sampler descriptor are **GFX10 T#/S# structures**, the same structures the
   translator reads. The layer writes them itself in `Create*View`; this does not depend on what the console driver
   wrote. If the game builds descriptors in memory itself, it must use the same format (the shader reads raw T#/S#),
