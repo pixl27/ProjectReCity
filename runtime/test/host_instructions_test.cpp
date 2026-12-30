@@ -167,6 +167,30 @@ int main() {
                                               0x40, 0x48, 0x39, 0xC8, 0x76, 0xF2};
         check(!decode_clwb_loop(wrong_target, sizeof(wrong_target), loop), "jcc not landing on the clwb is rejected");
     }
+    {
+        // SIB clwb (emulate_length only, it is stepped over): 66 0F AE 34 25 00000000 = modrm 0x34 (reg 6,
+        // rm 4 SIB), SIB 0x25 (no index, base 5 with mod 0 -> disp32) = 9 bytes.
+        const unsigned char clwb_sib[] = {0x66, 0x0F, 0xAE, 0x34, 0x25, 0, 0, 0, 0};
+        check(emulate_length(clwb_sib, sizeof(clwb_sib), &name) == 9 && name && std::strcmp(name, "CLWB") == 0,
+              "clwb with a SIB byte and disp32 is CLWB, 9 bytes");
+        const unsigned char clwb_sib_cut[] = {0x66, 0x0F, 0xAE, 0x34};
+        check(emulate_length(clwb_sib_cut, sizeof(clwb_sib_cut), &name) == 0,
+              "clwb with the SIB byte cut off is not emulated");
+        // CLFLUSHOPT (66 0F AE /7) is not CLWB and must not be stepped over as one.
+        const unsigned char clflushopt[] = {0x66, 0x0F, 0xAE, 0x38};
+        check(emulate_length(clflushopt, sizeof(clflushopt), &name) == 0,
+              "66 0F AE /7 is CLFLUSHOPT, not emulated");
+        // The canonical tail with the wrong add immediate (add rax, 0x41) is not the flush loop.
+        const unsigned char clwb_bad_add[] = {0x66, 0x0F, 0xAE, 0x30, 0x48, 0x83, 0xC0,
+                                              0x41, 0x48, 0x39, 0xC8, 0x76, 0xF3};
+        ClwbLoop loop;
+        check(!decode_clwb_loop(clwb_bad_add, sizeof(clwb_bad_add), loop),
+              "clwb followed by add rax,0x41 is not the flush loop");
+        const unsigned char clwb_then_nop[] = {0x66, 0x0F, 0xAE, 0x30, 0x90, 0x90, 0x90, 0x90,
+                                               0x90, 0x90, 0x90, 0x90, 0x90};
+        check(!decode_clwb_loop(clwb_then_nop, sizeof(clwb_then_nop), loop),
+              "clwb then nops is not the flush loop");
+    }
 #if defined(_WIN32)
     {
         // Run the real instruction on this CPU: an Intel host raises #UD and the vectored handler installed by
@@ -254,6 +278,139 @@ int main() {
                 check(got == clwb_loop_end(base, end, true),
                       "executed CLWB flush loop leaves the cursor at clwb_loop_end");
                 VirtualFree(flush, 0, MEM_RELEASE);
+            }
+
+            // Executed handler fallbacks and more register shapes: bare CLZERO, lone CLWB, MONITORX, a CLZERO
+            // loop whose cursor starts at the limit, CLWB loops with rcx / rsi / r9 cursors (r10 limit), INSERTQ
+            // into xmm3 and xmm8, and an INSERTQ that straddles a page end into an unreadable page.
+            using Reg2Fn = unsigned long long (*)(unsigned long long, unsigned long long);
+            using Void2Fn = void (*)(void*, const void*);
+            auto* buf2 = static_cast<unsigned char*>(
+                VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            check(buf2 != nullptr, "VirtualAlloc for the handler fallback tests");
+            if (buf2) {
+                const unsigned long long base2 = reinterpret_cast<unsigned long long>(buf2);
+                const unsigned long long end2 = base2 + 0x100;
+                std::memset(buf2, 0xAA, 0x200);
+
+                // mov rax, rcx; clzero; ret -- a bare CLZERO zeroes exactly its 64-byte line (no loop follows).
+                static const unsigned char b_clzero[] = {0x48, 0x89, 0xC8, 0x0F, 0x01, 0xFC, 0xC3};
+                std::memcpy(code, b_clzero, sizeof(b_clzero));
+                FlushInstructionCache(GetCurrentProcess(), code, sizeof(b_clzero));
+                reinterpret_cast<Void2Fn>(code)(buf2, nullptr);
+                check(buf2[0] == 0 && buf2[0x3F] == 0 && buf2[0x40] == 0xAA,
+                      "executed bare CLZERO zeroes exactly the 64-byte line at RAX");
+
+                // mov rax, rcx; clwb (rax); ret -- a lone CLWB is stepped over and leaves RAX alone.
+                static const unsigned char b_clwb[] = {0x48, 0x89, 0xC8, 0x66, 0x0F, 0xAE, 0x30, 0xC3};
+                std::memcpy(code, b_clwb, sizeof(b_clwb));
+                FlushInstructionCache(GetCurrentProcess(), code, sizeof(b_clwb));
+                const unsigned long long lone = reinterpret_cast<Reg2Fn>(code)(base2, 0);
+                check(lone == base2, "executed lone CLWB is stepped over without touching RAX");
+
+                // monitorx; mov eax, 0x42; ret -- MONITORX/MWAITX only affect monitor state and are stepped over.
+                static const unsigned char b_monitorx[] = {0x0F, 0x01, 0xFA, 0xB8, 0x42, 0x00, 0x00, 0x00, 0xC3};
+                std::memcpy(code, b_monitorx, sizeof(b_monitorx));
+                FlushInstructionCache(GetCurrentProcess(), code, sizeof(b_monitorx));
+                check(reinterpret_cast<Reg2Fn>(code)(0, 0) == 0x42ull,
+                      "executed MONITORX is stepped over and the next instruction runs");
+
+                // clzero loop whose cursor starts equal to the limit: one line zeroed, cursor at limit + 0x40.
+                std::memset(buf2, 0xAA, 0x100);
+                // mov rax, rdx; mov rcx, rdx; clzero; add rax,0x40; cmp rax,rcx; jb -12; ret
+                static const unsigned char b_clzero_eq[] = {0x48, 0x89, 0xD0, 0x48, 0x89, 0xD1, 0x0F, 0x01,
+                                                            0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xC8,
+                                                            0x72, 0xF4, 0xC3};
+                std::memcpy(code, b_clzero_eq, sizeof(b_clzero_eq));
+                FlushInstructionCache(GetCurrentProcess(), code, sizeof(b_clzero_eq));
+                const unsigned long long eq = reinterpret_cast<Reg2Fn>(code)(0, base2);
+                check(eq == base2 + 0x40 && buf2[0] == 0 && buf2[0x3F] == 0 && buf2[0x40] == 0xAA,
+                      "executed CLZERO loop with cursor = limit zeroes one line and stops");
+
+                // clwb (%rcx); add rcx,0x40; cmp rcx,rdx; jbe -13; mov rax,rcx; ret
+                static const unsigned char b_clwb_rcx[] = {0x66, 0x0F, 0xAE, 0x31, 0x48, 0x83, 0xC1, 0x40, 0x48,
+                                                           0x39, 0xD1, 0x76, 0xF3, 0x48, 0x89, 0xC8, 0xC3};
+                std::memcpy(code, b_clwb_rcx, sizeof(b_clwb_rcx));
+                FlushInstructionCache(GetCurrentProcess(), code, sizeof(b_clwb_rcx));
+                check(reinterpret_cast<Reg2Fn>(code)(base2, end2) == clwb_loop_end(base2, end2, true),
+                      "executed rcx-cursor CLWB loop leaves the cursor at clwb_loop_end");
+
+                // push rsi; mov rsi,rcx; clwb (%rsi); add rsi,0x40; cmp rsi,rdx; jbe -13; mov rax,rsi; pop rsi; ret
+                // (RSI is callee-saved on Windows x64, so the cursor is restored like compiled code would.)
+                static const unsigned char b_clwb_rsi[] = {0x56, 0x48, 0x89, 0xCE, 0x66, 0x0F, 0xAE, 0x36, 0x48,
+                                                           0x83, 0xC6, 0x40, 0x48, 0x39, 0xD6, 0x76, 0xF3, 0x48,
+                                                           0x89, 0xF0, 0x5E, 0xC3};
+                std::memcpy(code, b_clwb_rsi, sizeof(b_clwb_rsi));
+                FlushInstructionCache(GetCurrentProcess(), code, sizeof(b_clwb_rsi));
+                check(reinterpret_cast<Reg2Fn>(code)(base2, end2) == clwb_loop_end(base2, end2, true),
+                      "executed rsi-cursor CLWB loop leaves the cursor at clwb_loop_end");
+
+                // mov r9,rcx; mov r10,rdx; clwb (%r9); add r9,0x40; cmp r9,r10; jbe -14; mov rax,r9; ret
+                static const unsigned char b_clwb_r9[] = {0x49, 0x89, 0xC9, 0x49, 0x89, 0xD2, 0x66, 0x41,
+                                                          0x0F, 0xAE, 0x31, 0x49, 0x83, 0xC1, 0x40, 0x4D,
+                                                          0x39, 0xD1, 0x76, 0xF2, 0x4C, 0x89, 0xC8, 0xC3};
+                std::memcpy(code, b_clwb_r9, sizeof(b_clwb_r9));
+                FlushInstructionCache(GetCurrentProcess(), code, sizeof(b_clwb_r9));
+                check(reinterpret_cast<Reg2Fn>(code)(base2, end2) == clwb_loop_end(base2, end2, true),
+                      "executed r9-cursor CLWB loop with an r10 limit leaves the cursor at clwb_loop_end");
+
+                // INSERTQ into xmm3 and (REX.R) xmm8 through the handler: the immediate form inserts the low 16
+                // bits of xmm1 at bit 16 and clears the destination's upper quadword.
+                alignas(16) std::uint64_t dest3[2] = {0x1122334455667788ull, 0xFFFFFFFFFFFFFFFFull};
+                alignas(16) const std::uint64_t src1[2] = {0xAABBCCDDEEFF0011ull, 0};
+                const unsigned char insertq_ref[] = {0xF2, 0x0F, 0x78, 0xC1, 0x10, 0x10};
+                Sse4aInstruction ref;
+                check(decode_sse4a(insertq_ref, sizeof(insertq_ref), ref), "INSERTQ reference decodes");
+                std::uint64_t exp_low = dest3[0], exp_high = dest3[1];
+                emulate_sse4a(ref, exp_low, exp_high, src1[0], src1[1]);
+                // movdqu xmm3,[rcx]; movdqu xmm1,[rdx]; insertq xmm3,xmm1,0x10,0x10; movdqu [rcx],xmm3; ret
+                static const unsigned char b_insertq3[] = {0xF3, 0x0F, 0x6F, 0x19, 0xF3, 0x0F, 0x6F, 0x0A,
+                                                           0xF2, 0x0F, 0x78, 0xD9, 0x10, 0x10, 0xF3, 0x0F,
+                                                           0x7F, 0x19, 0xC3};
+                std::memcpy(code, b_insertq3, sizeof(b_insertq3));
+                FlushInstructionCache(GetCurrentProcess(), code, sizeof(b_insertq3));
+                reinterpret_cast<Void2Fn>(code)(dest3, src1);
+                check(dest3[0] == exp_low && dest3[1] == 0, "executed INSERTQ into xmm3 matches emulate_sse4a");
+
+                alignas(16) std::uint64_t dest8[2] = {0x1122334455667788ull, 0xFFFFFFFFFFFFFFFFull};
+                std::uint64_t exp_low8 = dest8[0], exp_high8 = dest8[1];
+                emulate_sse4a(ref, exp_low8, exp_high8, src1[0], src1[1]);
+                // sub rsp,0x18; movdqu [rsp],xmm8; movdqu xmm8,[rcx]; movdqu xmm1,[rdx];
+                // insertq xmm8,xmm1,0x10,0x10; movdqu [rcx],xmm8; movdqu xmm8,[rsp]; add rsp,0x18; ret
+                // (XMM8 is callee-saved on Windows x64, so it is saved and restored around the call.)
+                static const unsigned char b_insertq8[] = {0x48, 0x83, 0xEC, 0x18, 0xF3, 0x44, 0x0F, 0x7F, 0x04,
+                                                           0x24, 0xF3, 0x44, 0x0F, 0x6F, 0x01, 0xF3, 0x0F, 0x6F,
+                                                           0x0A, 0xF2, 0x44, 0x0F, 0x78, 0xC1, 0x10, 0x10, 0xF3,
+                                                           0x44, 0x0F, 0x7F, 0x01, 0xF3, 0x44, 0x0F, 0x6F, 0x04,
+                                                           0x24, 0x48, 0x83, 0xC4, 0x18, 0xC3};
+                std::memcpy(code, b_insertq8, sizeof(b_insertq8));
+                FlushInstructionCache(GetCurrentProcess(), code, sizeof(b_insertq8));
+                reinterpret_cast<Void2Fn>(code)(dest8, src1);
+                check(dest8[0] == exp_low8 && dest8[1] == 0, "executed INSERTQ into xmm8 matches emulate_sse4a");
+                VirtualFree(buf2, 0, MEM_RELEASE);
+            }
+            {
+                // INSERTQ placed 10 bytes before a page end: copy_readable's guarded path (headroom 10 < 15),
+                // first with a readable next page (the __try copy succeeds), then with the next page unreadable
+                // (the __except copies the readable headroom). The instruction still emulates and the program
+                // continues at -4 (mov al, 0x42; ret).
+                using OneFn = unsigned long long (*)();
+                auto* straddle = static_cast<unsigned char*>(
+                    VirtualAlloc(nullptr, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+                check(straddle != nullptr, "VirtualAlloc for the page-straddle test");
+                if (straddle) {
+                    static const unsigned char tail[] = {0xF2, 0x0F, 0x78, 0xC1, 0x10, 0x10,
+                                                         0xB0, 0x42, 0xC3, 0xCC};
+                    std::memcpy(straddle + 0x1000 - 10, tail, sizeof(tail));
+                    FlushInstructionCache(GetCurrentProcess(), straddle + 0x1000 - 10, sizeof(tail));
+                    const unsigned long long gotA = reinterpret_cast<OneFn>(straddle + 0x1000 - 10)();
+                    check((gotA & 0xFFull) == 0x42ull, "straddling INSERTQ emulates with the next page readable");
+                    DWORD oldp = 0;
+                    VirtualProtect(straddle + 0x1000, 0x1000, PAGE_NOACCESS, &oldp);
+                    const unsigned long long gotB = reinterpret_cast<OneFn>(straddle + 0x1000 - 10)();
+                    check((gotB & 0xFFull) == 0x42ull, "straddling INSERTQ emulates with the next page unreadable");
+                    VirtualFree(straddle, 0, MEM_RELEASE);
+                }
             }
             VirtualFree(code, 0, MEM_RELEASE);
         }
