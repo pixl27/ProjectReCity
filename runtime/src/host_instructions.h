@@ -7,7 +7,7 @@
 // CLWB and MONITORX/MWAITX only affect cache/monitor state and are stepped over; the canonical CLWB flush loop
 // covers its range in one trap instead of one exception per 64-byte line. CLZERO zeroes its line, and the
 // canonical CLZERO zeroing loop is completed in one trap instead of one exception per line
-// (docs/retail_boot_chain.md section 3.11). INSERTQ and EXTRQ operate on the low 64 bits of XMM registers and are
+// (docs/retail_boot_intel_host.md). INSERTQ and EXTRQ operate on the low 64 bits of XMM registers and are
 // emulated bit for bit.
 #pragma once
 
