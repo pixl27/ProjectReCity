@@ -24,9 +24,17 @@
 // RAX. Device slot 14 therefore wraps the created heap in a heap proxy that performs that conversion. The heap
 // proxy holds a reference to the device proxy, and its ID3D12DeviceChild::GetDevice returns that same proxy.
 // The proxy's heap slots 9/10 expose only the Xbox shape: a PC C++ caller using the PC header's return convention
-// would not receive the value, while GetDesc and the other heap slots forward the PC convention unchanged. A
-// direct one-argument call against a real PC heap is invalid, so the device test exercises the conversion on the
-// wrapper and compares it with a hidden-pointer call against the real heap.
+// would not receive the value. Device slot 43 (GetAdapterLuid, 8 bytes) uses the same RAX / hidden-pointer probe
+// against the underlying device and supports both MSVC callers (this in RCX, writable LUID* in RDX) and Xbox callers
+// (this in RCX, 8-byte LUID returned in RAX). Methods returning a struct by value (> 8 bytes) on device slots
+// 25/26/56/68 (GetResourceAllocationInfo/1/2, GetCustomHeapProperties), heap slot 8 (GetDesc) and queue slot 18
+// (GetDesc) use a generic dual-ABI struct-return thunk that detects at run time whether RCX or RDX holds `this`
+// (standard MSVC puts `this` in RCX and the hidden return buffer in RDX; the Xbox ABI swaps them) and normalizes to
+// the PC convention. Device slot 80 is PC GetResourceAllocationInfo3 (struct return, 6 arguments); the public HLE's
+// WaitFrameEventX takes it by default, and it gets the same thunk when RECITY_XS_WAIT_EVENT_SLOT moves the route away
+// (an Xbox route on any of these slots wins over the thunk). A slot past the PC vtable writes SizeInBytes = UINT64_MAX
+// into the caller's buffer. A direct one-argument call against a real PC heap is invalid, so the device test exercises the
+// conversion on the wrapper and compares it with a hidden-pointer call against the real heap.
 //
 // Every other PC device slot is forwarded by a generated thunk that swaps `this` to the PC device. The proxy's
 // vtable therefore follows the PC device order, with slots 62 and 76 and the public HLE's 48/73/78/79/80 deliberately
@@ -118,30 +126,42 @@ using ConsoleDescriptorHeapHandler = HRESULT (*)(ID3D12Device* real, const D3D12
 void set_console_descriptor_heap_handler(ConsoleDescriptorHeapHandler handler);
 
 // True for slots the proxy handles itself rather than forwarding verbatim: IUnknown (0-2), 8 and 75 (queue
-// proxies), 9 (allocator proxies), 14, 31/34/35/45/46/50 (proxies unwrapped), 32 and 36 (fence proxies), 48/73 and
-// 78/79/80 (the Xbox slots above, at their configured indices), 62, 67 and 76. Slot 10 is intentionally false: the
-// measured 9/10 handle conversion is on the heap proxy, and device slot 9 is CreateCommandAllocator, which the proxy
-// handles for the allocator proxy.
+// proxies), 9 (allocator proxies), 14, 25/26/56/68 (dual-ABI struct-return thunks), 31/34/35/45/46/50 (proxies
+// unwrapped), 32 and 36 (fence proxies), 43 (GetAdapterLuid dual RAX/hidden-pointer), 48/73 and 78/79/80 (the Xbox
+// slots above, at their configured indices), 62, 67, 76 and 80 (WaitFrameEventX, or the struct-return thunk when
+// the route is moved). Slot 10 is intentionally false: the measured 9/10 handle
+// conversion is on the heap proxy, and device slot 9 is CreateCommandAllocator, which the proxy handles for the
+// allocator proxy.
 bool device_slot_overridden(unsigned slot);
 
-// Queue and fence proxies created by device slots 8/75 and 36. The real_* accessors return the wrapped object
-// (no reference added), or null when the pointer is not such a proxy.
+// Queue, fence, allocator, resource and memory-heap proxies created by device slots 8/75, 36, 9, 27/29/30/76 and
+// 28/49. The real_* accessors return the wrapped object (no reference added), or null when the pointer is not such a
+// proxy.
 bool is_queue_proxy(const void* queue);
 bool is_fence_proxy(const void* fence);
+bool is_resource_proxy(const void* resource);
+bool is_memory_heap_proxy(const void* heap);
 ID3D12CommandQueue* queue_proxy_real_queue(const void* queue);
 ID3D12Fence* fence_proxy_real_fence(const void* fence);
-// Public slots forwarded (19 for a queue; 11 or 12 for a fence), and the size of the proxy's vtable.
+ID3D12Resource* resource_proxy_real_resource(const void* resource);
+ID3D12Heap* memory_heap_proxy_real_heap(const void* heap);
+// Public slots forwarded (19 for a queue; 11 or 12 for a fence; 15..17 for a resource; 9 or 10 for a heap), and the
+// size of the proxy's vtable.
 unsigned queue_proxy_slot_count(const void* queue);
 unsigned fence_proxy_slot_count(const void* fence);
+unsigned resource_proxy_slot_count(const void* resource);
+unsigned memory_heap_proxy_slot_count(const void* heap);
 unsigned queue_proxy_table_size();
 unsigned fence_proxy_table_size();
 // Live references on a queue, fence or allocator proxy (0 for anything else). Test helper.
 unsigned long command_object_proxy_ref_count(const void* object);
-// Per-slot call counters and first-call flags, shared by all queue proxies and all fence proxies.
+// Per-slot call counters and first-call flags, shared by all proxies of each kind.
 std::uint64_t queue_slot_hits(unsigned slot);
 bool queue_slot_first_call_seen(unsigned slot);
 std::uint64_t fence_slot_hits(unsigned slot);
 bool fence_slot_first_call_seen(unsigned slot);
+std::uint64_t resource_slot_hits(unsigned slot);
+std::uint64_t memory_heap_slot_hits(unsigned slot);
 // Vtable reads past a queue or fence proxy table that faulted in its guard region (counted by the fault logger).
 std::uint64_t queue_table_overruns();
 std::uint64_t fence_table_overruns();
@@ -174,7 +194,7 @@ unsigned command_list_proxy_table_size();
 std::uint64_t list_slot_hits(unsigned slot);
 bool list_slot_first_call_seen(unsigned slot);
 
-// Heap slots 0-2, 7 (GetDevice -> device proxy) and 9/10 (handle conversion).
+// Heap slots 0-2, 7 (GetDevice -> device proxy), 8 (GetDesc dual-ABI struct-return thunk) and 9/10 (handle conversion).
 bool heap_slot_overridden(unsigned slot);
 
 // Console list slot mapping: returns PC vtable slot or ~0u if console-only / unforwarded.
@@ -205,5 +225,14 @@ bool device_slot_first_call_seen(unsigned slot);
 std::uint64_t heap_slot_hits(unsigned slot);
 bool heap_slot_first_call_seen(unsigned slot);
 void reset_device_proxy_stats();
+
+// Struct-return thunks (device 25/26/56/68/80, heap 8, queue 18), counted like the hit counters above:
+//   unresolved: neither RCX nor RDX was the proxy; nothing was forwarded or written and RAX was 0 (logged once
+//               per kind and slot);
+//   ambiguous:  both started with the proxy's vtable and the live-proxy probe could not tell them apart, so RCX (the
+//               MSVC order) was taken (logged once per kind and slot). A buffer holding a stale vtable pointer that
+//               the probe does tell apart is not counted here.
+std::uint64_t struct_return_unresolved_calls();
+std::uint64_t struct_return_ambiguous_calls();
 
 }  // namespace rt::d3d12_xs
