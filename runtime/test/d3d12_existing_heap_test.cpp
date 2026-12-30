@@ -10,6 +10,8 @@
 #include "host_adapter.h"
 #include "host_wine.h"
 #include "../shims/d3d12_com.h"
+#include "../shims/xbox_texture_layout.h"
+#include "../shims/xg_xs.h"
 #include <dxgi1_4.h>
 #include <cstring>
 #include <string>
@@ -247,12 +249,94 @@ int check_title_placed(ID3D12Device* device, const char* kind, void* pages, UINT
     EXPECT(FAILED(rt::d3d12::create_buffer_at_host_address(device, pages, too_many_mips, 0x6u,
                                                            IID_PPV_ARGS(&refused_texture.p))) &&
            refused_texture.p == nullptr);
-    // An address off the buffer alignment can't be bound inside the import: the ordinary-buffer fallback answers.
+    // An address off the buffer alignment can't be bound inside the import: the ordinary-buffer fallback answers,
+    // adopted to the console VA the title placed it at.
     Ref<ID3D12Resource> fallback;
     EXPECT_HR(rt::d3d12::create_buffer_at_host_address(device, bytes + 1, desc, 0xFFFFFFFFu, IID_PPV_ARGS(&fallback.p)), S_OK);
-    EXPECT(fallback->GetGPUVirtualAddress() != reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(bytes + 1));
+    EXPECT(fallback->GetGPUVirtualAddress() == reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(bytes + 1));
     std::printf("%s: %s, %llu bytes: GPU VA is the address, a GPU copy reads the CPU's writes\n", who, kind,
                 static_cast<unsigned long long>(size));
+    return 0;
+}
+
+// A texture placed with the Xbox linear layout word (0x100): slot 133 creates an ordinary committed texture and
+// copies the linear subresources on the title's pages into its image. A slot 8 write into the pages refreshes the
+// subresources it touches (xg_xs host write hook), and Map hands out the pages at a subresource's offset so a
+// texture lock's writes reach the image on Unmap. 4x2 RGBA8 with two mips.
+int check_title_placed_linear_texture(ID3D12Device* device) {
+    const char* who = "vulkan slot-133 linear texture";
+    rt::xbox_texture::LinearTexture layout;
+    EXPECT(rt::xbox_texture::make_linear_texture(3, 4, 2, 1, 2, DXGI_FORMAT_R8G8B8A8_UNORM, layout));
+    rt::xbox_texture::SubresourceLayout mip0{}, mip1{};
+    EXPECT(rt::xbox_texture::subresource_layout(layout, 0, mip0));
+    EXPECT(rt::xbox_texture::subresource_layout(layout, 1, mip1));
+    auto* const pages = static_cast<std::uint8_t*>(
+        VirtualAlloc(nullptr, layout.bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    EXPECT(pages != nullptr);
+    for (std::uint64_t i = 0; i < layout.bytes; ++i) pages[i] = static_cast<std::uint8_t>(i * 37u + 11u);
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = 4;
+    desc.Height = 2;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 2;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    Ref<ID3D12Resource> texture;
+    EXPECT_HR(rt::d3d12::create_buffer_at_host_address(device, pages, desc, 0x6u, IID_PPV_ARGS(&texture.p), 0x100u),
+              S_OK);
+    EXPECT(texture.p != nullptr);
+    const auto hook = rt::xg_xs::host_write_hook().load();
+    EXPECT(hook != nullptr);
+    std::vector<std::uint8_t> read(layout.bytes);
+    // Rows carry the texels; the padding up to the pitch is not part of the copy.
+    const auto rows_match = [](const std::uint8_t* got, const std::uint8_t* want,
+                               const rt::xbox_texture::SubresourceLayout& sr, std::uint32_t row_bytes) {
+        for (std::uint32_t y = 0; y < sr.rows; ++y)
+            if (std::memcmp(got + std::uint64_t(y) * sr.row_pitch, want + std::uint64_t(y) * sr.row_pitch,
+                            row_bytes) != 0)
+                return false;
+        return true;
+    };
+    constexpr std::uint32_t kTexelBytes = 4;  // R8G8B8A8_UNORM
+    // The placement copies the pages into both mips.
+    std::memset(read.data(), 0, read.size());
+    EXPECT_HR(texture->ReadFromSubresource(read.data(), mip0.row_pitch, mip0.slice_pitch, 0, nullptr), S_OK);
+    EXPECT(rows_match(read.data(), pages + mip0.offset, mip0, 4 * kTexelBytes));
+    EXPECT_HR(texture->ReadFromSubresource(read.data(), mip1.row_pitch, mip1.slice_pitch, 1, nullptr), S_OK);
+    EXPECT(rows_match(read.data(), pages + mip1.offset, mip1, 2 * kTexelBytes));
+
+    // A slot 8 write into mip 0's pages refreshes mip 0 in the image.
+    for (std::uint64_t i = 0; i < mip0.size; ++i) pages[mip0.offset + i] ^= 0x5a;
+    hook(pages, mip0.offset, static_cast<std::uint32_t>(mip0.size));
+    std::memset(read.data(), 0, read.size());
+    EXPECT_HR(texture->ReadFromSubresource(read.data(), mip0.row_pitch, mip0.slice_pitch, 0, nullptr), S_OK);
+    EXPECT(rows_match(read.data(), pages + mip0.offset, mip0, 4 * kTexelBytes));
+
+    // A texture lock's Map hands out the pages at the subresource's offset; Unmap copies them into the image.
+    void* mapped = nullptr;
+    EXPECT_HR(texture->Map(1, nullptr, &mapped), S_OK);
+    EXPECT(mapped == pages + mip1.offset);
+    for (std::uint32_t y = 0; y < mip1.rows; ++y)
+        for (std::uint32_t x = 0; x < 2 * kTexelBytes; ++x)
+            static_cast<std::uint8_t*>(mapped)[std::uint64_t(y) * mip1.row_pitch + x] =
+                static_cast<std::uint8_t>(y * 31u + x * 7u + 3u);
+    texture->Unmap(1, nullptr);
+    std::memset(read.data(), 0, read.size());
+    EXPECT_HR(texture->ReadFromSubresource(read.data(), mip1.row_pitch, mip1.slice_pitch, 1, nullptr), S_OK);
+    EXPECT(rows_match(read.data(), pages + mip1.offset, mip1, 2 * kTexelBytes));
+
+    // Another layout word (the tiled 0x102) keeps the committed texture without reading the pages.
+    {
+        Ref<ID3D12Resource> tiled;
+        EXPECT_HR(rt::d3d12::create_buffer_at_host_address(device, pages, desc, 0x6u, IID_PPV_ARGS(&tiled.p), 0x102u),
+                  S_OK);
+        void* data = nullptr;
+        EXPECT(tiled->Map(0, nullptr, &data) == E_INVALIDARG);
+    }
+    VirtualFree(pages, 0, MEM_RELEASE);
+    std::printf("%s: mip 0 and mip 1 reach the image at placement, on a slot 8 write, and through Map/Unmap\n", who);
     return 0;
 }
 
@@ -293,7 +377,7 @@ int check_title_placed_all(ID3D12Device* device) {
             Ref<ID3D12Resource> buffer;
             EXPECT_HR(rt::d3d12::create_buffer_at_host_address(device, cached_pages, desc, 0xFFFFFFFFu, IID_PPV_ARGS(&buffer.p)), S_OK);
             if (cache_modified) {
-                EXPECT(buffer->GetGPUVirtualAddress() != reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(cached_pages));
+                EXPECT(buffer->GetGPUVirtualAddress() == reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(cached_pages));
             } else {
                 EXPECT(region.Protect == PAGE_READWRITE);
                 EXPECT(buffer->GetGPUVirtualAddress() == reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(cached_pages));
@@ -307,13 +391,16 @@ int check_title_placed_all(ID3D12Device* device) {
     char* partial = static_cast<char*>(VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_READWRITE));
     EXPECT(partial != nullptr && VirtualAlloc(partial, size / 2, MEM_COMMIT, PAGE_READWRITE) == partial);
     {
-        // Pages not committed yet (xmem commits on first touch) are not imported either: the fallback answers.
-        Ref<ID3D12Resource> fallback;
-        EXPECT_HR(rt::d3d12::create_buffer_at_host_address(device, partial, desc, 0xFFFFFFFFu, IID_PPV_ARGS(&fallback.p)), S_OK);
-        EXPECT(fallback->GetGPUVirtualAddress() != reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(partial));
+        // Pages not committed yet (xmem commits on first touch) are committed by the layer and imported: the
+        // buffer's GPU VA is the address the title placed it at.
+        Ref<ID3D12Resource> imported;
+        EXPECT_HR(rt::d3d12::create_buffer_at_host_address(device, partial, desc, 0xFFFFFFFFu, IID_PPV_ARGS(&imported.p)), S_OK);
+        EXPECT(imported->GetGPUVirtualAddress() == reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(partial));
+        MEMORY_BASIC_INFORMATION region{};
+        EXPECT(VirtualQuery(partial + size - 1, &region, sizeof(region)) != 0 && region.State == MEM_COMMIT);
     }
     VirtualFree(partial, 0, MEM_RELEASE);
-    std::printf("%s: a partly committed range falls back to an ordinary buffer\n", who);
+    std::printf("%s: a partly committed range is committed and imported\n", who);
     return failures;
 }
 
@@ -349,6 +436,7 @@ int main() {
         print_cases(vulkan_cases, "vulkan");
         failures += check_import(ours.p, vk.host_pointer_alignment != 0);
         if (vk.host_pointer_alignment) failures += check_title_placed_all(ours.p);
+        failures += check_title_placed_linear_texture(ours.p);
         Ref<IDXGIFactory4> factory;
         if (!hostwine::host_is_wine() && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory.p)))) {
             for (const bool warp : {false, true}) {
