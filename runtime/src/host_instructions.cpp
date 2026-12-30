@@ -311,20 +311,24 @@ bool apply_clwb_loop(CONTEXT& ctx, const std::uint8_t* rip, const std::uint8_t* 
 }
 
 // Copies up to `want` bytes from `p` into `out` and returns the count readable without faulting: an instruction
-// in the last bytes of a page can straddle into an unmapped page, and the handler must not fault itself.
+// in the last bytes of a page can straddle into an unmapped page, and the handler must not fault itself. The
+// handler runs without an SEH scope (clang-cl with /EHsc compiles __try out), so the next page is probed with
+// VirtualQuery instead of catching the fault.
 std::size_t copy_readable(const std::uint8_t* p, std::size_t want, std::uint8_t* out) {
     const std::uintptr_t headroom = 0x1000 - (reinterpret_cast<std::uintptr_t>(p) & 0xFFF);
     if (headroom >= want) {
         std::memcpy(out, p, want);
         return want;
     }
-    __try {
-        std::memcpy(out, p, want);
-        return want;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        std::memcpy(out, p, headroom);
+    std::memcpy(out, p, headroom);
+    const auto* next = reinterpret_cast<const std::uint8_t*>(reinterpret_cast<std::uintptr_t>(p) + headroom);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(next, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT) return headroom;
+    const DWORD protection = mbi.Protect & 0xFF;
+    if ((mbi.Protect & PAGE_GUARD) != 0 || protection == PAGE_NOACCESS || protection == PAGE_EXECUTE)
         return headroom;
-    }
+    std::memcpy(out + headroom, next, want - headroom);
+    return want;
 }
 
 void log_emulated(const char* name, const void* rip, std::size_t len) {
