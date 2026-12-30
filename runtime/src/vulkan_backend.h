@@ -987,7 +987,12 @@ public:
         // buffer as out of bounds, which is no reason to drop the submission.
         replay_.buffer_at = [this](std::uint64_t va, std::uint64_t& size, VkBuffer& buffer, VkDeviceSize& offset) {
             BufferVaIndex<ResourceId>::Hit hit{};
-            if (!buffer_vas_.find(va, hit, size)) return false;  // prefers an aliasing buffer that holds all of it
+            if (!buffer_vas_.find(va, hit, size)) {
+                // Title memory the game allocated outside D3D12: a VA no resource holds is imported from the host
+                // pages on first use and answers here like a buffer.
+                if (title_buffer_lookup_ && title_buffer_lookup_(va, size, buffer, offset)) return true;
+                return false;  // prefers an aliasing buffer that holds all of it
+            }
             const ResourceBinding* b = resolve(hit.id);
             if (!b) return false;
             buffer = b->buffer;
@@ -1258,6 +1263,32 @@ public:
     void set_heap_base(std::uint64_t heap_base) {
         std::unique_lock lock(resource_mutex_);
         replay_.heap_base = heap_base;
+    }
+
+    // Title memory the game allocated outside D3D12: a VA no resource holds (a vertex, index or immediate buffer at
+    // its own CPU address) is looked up here; the callback imports the host pages and answers with the VkBuffer
+    // and offset that hold the bytes, and may cut `size` at what it holds.
+    void set_title_buffer_lookup(
+        std::function<bool(std::uint64_t, std::uint64_t&, VkBuffer&, VkDeviceSize&)> lookup) {
+        std::unique_lock lock(resource_mutex_);
+        title_buffer_lookup_ = std::move(lookup);
+    }
+
+    // The device address holding console VA `va` through a registered buffer (a GPU address arena range, an
+    // upload/readback buffer or a title-placed host import): its binding's device address plus the offset inside.
+    // False when no buffer holds it. Takes the shared resource lock; do not call with the lock held.
+    bool buffer_device_address(std::uint64_t va, std::uint64_t& device_address) {
+        std::shared_lock lock(resource_mutex_);
+        BufferVaIndex<ResourceId>::Hit hit{};
+        if (!buffer_vas_.find(va, hit)) return false;
+        const ResourceBinding* b = resolve(hit.id);
+        if (!b || !b->buffer) return false;
+        VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        info.buffer = b->buffer;
+        const VkDeviceAddress base = vk.vkGetBufferDeviceAddress(device_, &info);
+        if (!base) return false;
+        device_address = base + b->buffer_offset + (va - b->va);
+        return true;
     }
 
     // Zeroed memory for unbound vertex and index buffers to read (ReplayFunctions::zero_buffer).
@@ -1673,6 +1704,7 @@ private:
     QueueHolds<VkSemaphore> holds_;
     std::unordered_map<ResourceId, ResourceBinding> resources_;
     BufferVaIndex<ResourceId> buffer_vas_;  // the addressable buffers of resources_, by VA range (buffer_at)
+    std::function<bool(std::uint64_t, std::uint64_t&, VkBuffer&, VkDeviceSize&)> title_buffer_lookup_;
     std::unordered_map<ResourceId, std::shared_ptr<SparseResource>> sparse_resources_;
     std::unordered_map<std::uintptr_t, ComputePipeline> pipelines_;
     std::unordered_map<std::uintptr_t, GraphicsPipeline> graphics_pipelines_;

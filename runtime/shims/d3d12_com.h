@@ -229,6 +229,11 @@ HRESULT create_console_descriptor_heap(ID3D12Device* device, const D3D12_DESCRIP
                                        D3D12_GPU_VIRTUAL_ADDRESS console_address, std::uint64_t console_size,
                                        REFIID riid, void** out);
 
+// The GFX10 buffer V# base the console VA `va` becomes for a translated shader: the device address of the buffer
+// that holds it minus heap_base (an arena range or upload/readback buffer is its own; a title-memory VA is imported
+// from its host pages on demand), or `va` when nothing holds it. For root descriptors and tests.
+std::uint64_t root_descriptor_shader_va(IUnknown* device, std::uint64_t va);
+
 // The VkImage behind a texture created by such a device, or VK_NULL_HANDLE. For tests and the swapchain.
 VkImage vulkan_image(ID3D12Resource* resource);
 // The VkBuffer behind a buffer created by such a device, or VK_NULL_HANDLE. For tests.
