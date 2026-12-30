@@ -1653,6 +1653,14 @@ if(TARGET Vulkan::Headers)
     add_test(NAME d3d12_com COMMAND d3d12_com_test)
     set_tests_properties(d3d12_com PROPERTIES SKIP_RETURN_CODE 77)
 
+    # A typed RGBA8/BGRA8 UNORM or SRGB texture takes render-target views in its sibling format.
+    add_executable(d3d12_srgb_sibling_view_test test/d3d12_srgb_sibling_view_test.cpp)
+    target_link_libraries(d3d12_srgb_sibling_view_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_compile_definitions(d3d12_srgb_sibling_view_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(d3d12_srgb_sibling_view_test PRIVATE /W4 /permissive- /utf-8)
+    add_test(NAME d3d12_srgb_sibling_view COMMAND d3d12_srgb_sibling_view_test)
+    set_tests_properties(d3d12_srgb_sibling_view PROPERTIES SKIP_RETURN_CODE 77)
+
     # Where the device finds its translated shaders (shader_path.txt, a path that is not UTF-8). No GPU.
     add_executable(d3d12_shader_path_test test/d3d12_shader_path_test.cpp)
     target_link_libraries(d3d12_shader_path_test PRIVATE gta6rt_d3d12_com)
