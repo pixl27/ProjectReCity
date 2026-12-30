@@ -555,6 +555,26 @@ std::filesystem::path shader_directory_from_file(const std::filesystem::path& co
     return std::filesystem::path(std::u8string(text.begin(), text.end()));
 }
 
+// Title-memory imports (DeviceState::TitleMemory): ranges stay for the process lifetime, so a long session must
+// not grow them without bound or walk the page table again for a VA that was refused before. The range cap is
+// RECITY_TITLE_MEMORY_MAX_RANGES (tests; 1024 by default) and the refusal cache holds this many ranges.
+constexpr std::size_t kTitleMemoryRefusedCache = 64;
+
+std::size_t title_memory_max_ranges() {
+    constexpr std::size_t fallback = 1024;
+    char text[24] = {};
+    size_t length = 0;
+    if (getenv_s(&length, text, sizeof(text), "RECITY_TITLE_MEMORY_MAX_RANGES") != 0 || length <= 1) return fallback;
+    char* end = nullptr;
+    const unsigned long long value = std::strtoull(text, &end, 10);
+    if (end == text || *end || !value) {
+        std::fprintf(stderr, "[rt] d3d12: RECITY_TITLE_MEMORY_MAX_RANGES=%s is not a positive number: ignored\n", text);
+        return fallback;
+    }
+    std::fprintf(stderr, "[rt] d3d12: RECITY_TITLE_MEMORY_MAX_RANGES: at most %llu title-memory range(s)\n", value);
+    return static_cast<std::size_t>(value);
+}
+
 // What a device's children need from it, kept apart from the COM class so children can hold a plain pointer.
 struct DeviceState {
     VulkanDeviceInfo info;
@@ -767,6 +787,194 @@ struct DeviceState {
                 arena.free.erase(it);
             }
         }
+    }
+
+    // Title memory the game allocated outside D3D12 (its own heap pages): on the console a title's CPU pointer is
+    // also the GPU address. A VA no D3D12 resource holds is imported from the host pages on first use with
+    // VK_EXT_external_memory_host and kept in a VkBuffer under that address: VA-based commands (vertex, index,
+    // indirect, immediate) bind it directly (VulkanContext::buffer_at), and a buffer V# for such a VA is rewritten
+    // to the buffer's device address (shader_buffer_base). Ranges are page-aligned around the VA asked for.
+    struct TitleMemory {
+        struct Range {
+            std::uint64_t base = 0, size = 0, device_address = 0;
+            VkBuffer buffer = VK_NULL_HANDLE;
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+        };
+        struct Refused {
+            std::uint64_t base = 0, size = 0;
+        };
+        std::mutex mutex;
+        std::vector<Range> ranges;
+        std::vector<Refused> refused;  // page ranges that were not imported (bounded negative cache)
+        std::size_t max_ranges = 0;    // from RECITY_TITLE_MEMORY_MAX_RANGES once the first import runs
+        std::once_flag refused_import;
+        std::once_flag range_cap_logged;
+    } title_memory_;
+    bool title_memory_disabled = false;
+
+    // The buffer holding [va, va + size) in title memory: the cached import that holds va, or a new import of the
+    // host pages that cover it. `size` is cut at what the import holds; device_address gets the memory's device
+    // address at va when asked. False when the extension is missing, a page is not plain committed memory, or the
+    // driver refuses the import.
+    bool title_memory_at(std::uint64_t va, std::uint64_t& size, VkBuffer& buffer, VkDeviceSize& offset,
+                         std::uint64_t* device_address = nullptr) {
+        if (!va || va < arena.size || title_memory_disabled) return false;
+        std::lock_guard lock(title_memory_.mutex);
+        if (!title_memory_.max_ranges) title_memory_.max_ranges = title_memory_max_ranges();
+        for (const TitleMemory::Range& r : title_memory_.ranges) {
+            if (va < r.base || va - r.base >= r.size) continue;
+            offset = va - r.base;
+            size = std::min<std::uint64_t>(size, r.size - offset);
+            buffer = r.buffer;
+            if (device_address) *device_address = r.device_address + offset;
+            return true;
+        }
+        for (const TitleMemory::Refused& r : title_memory_.refused) {
+            if (va >= r.base && va - r.base < r.size) return false;
+        }
+        const VkDeviceSize alignment = info.host_pointer_alignment;
+        if (!get_host_pointer_properties || !alignment) {
+            title_memory_disabled = true;
+            return false;
+        }
+        const std::uint64_t base = va & ~(std::uint64_t(alignment) - 1);
+        const std::uint64_t in_page = va - base;
+        if (!size || size > (std::uint64_t(1) << 30) - in_page) return false;
+        const std::uint64_t need = in_page + size;
+        std::uint64_t bytes = (need + alignment - 1) / alignment * alignment;
+        // Remember a refused range in the bounded cache so a repeated miss does not walk the pages again.
+        const auto refuse = [&](std::uint64_t range_base, std::uint64_t range_size) {
+            if (title_memory_.refused.size() < kTitleMemoryRefusedCache)
+                title_memory_.refused.push_back({range_base, range_size});
+            return false;
+        };
+        if (title_memory_.ranges.size() >= title_memory_.max_ranges) {
+            std::call_once(title_memory_.range_cap_logged, [&] {
+                std::fprintf(stderr, "[rt] d3d12: title memory range cap reached (max %zu); va=0x%llx stays as given\n",
+                             title_memory_.max_ranges, (unsigned long long)va);
+            });
+            return refuse(base, bytes);
+        }
+        // Every page has to be plain committed memory: a reserved or write-combined page is not imported.
+        for (std::uint64_t at = 0; at < bytes;) {
+            MEMORY_BASIC_INFORMATION region{};
+            const void* const q = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base + at));
+            if (!VirtualQuery(q, &region, sizeof(region)) || region.State != MEM_COMMIT ||
+                (region.Protect & (PAGE_WRITECOMBINE | PAGE_NOCACHE))) {
+                std::call_once(title_memory_.refused_import, [&] {
+                    std::fprintf(stderr, "[rt] d3d12: title memory va=0x%llx + %llu not importable (pages)\n",
+                                 (unsigned long long)va, (unsigned long long)size);
+                });
+                return refuse(base, bytes);
+            }
+            const std::uint64_t end = reinterpret_cast<std::uintptr_t>(region.BaseAddress) + region.RegionSize;
+            if (end <= base + at) return false;
+            at = end - base;
+        }
+        auto& vk = context->vk;
+        const bool need_bda = info.buffer_device_address || arena.buffer != VK_NULL_HANDLE;
+        VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+        external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external};
+        bi.size = bytes;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                   VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                   VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                   VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+        if (info.conditional_rendering) bi.usage |= VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
+        if (need_bda) bi.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        share(bi);
+        VkBuffer imported = VK_NULL_HANDLE;
+        if (vk.vkCreateBuffer(info.device, &bi, nullptr, &imported) != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        vk.vkGetBufferMemoryRequirements(info.device, imported, &req);
+        if (req.size > bytes) {
+            vk.vkDestroyBuffer(info.device, imported, nullptr);
+            bytes = (req.size + alignment - 1) / alignment * alignment;
+            bi.size = bytes;
+            imported = VK_NULL_HANDLE;
+            if (vk.vkCreateBuffer(info.device, &bi, nullptr, &imported) != VK_SUCCESS) return false;
+            vk.vkGetBufferMemoryRequirements(info.device, imported, &req);
+            if (req.size > bytes) {
+                vk.vkDestroyBuffer(info.device, imported, nullptr);
+                return false;
+            }
+        }
+        void* const base_address = reinterpret_cast<void*>(static_cast<std::uintptr_t>(base));
+        VkMemoryHostPointerPropertiesEXT host{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+        if (get_host_pointer_properties(info.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                                        base_address, &host) != VK_SUCCESS) {
+            vk.vkDestroyBuffer(info.device, imported, nullptr);
+            std::call_once(title_memory_.refused_import, [&] {
+                std::fprintf(stderr, "[rt] d3d12: title memory va=0x%llx not importable (host properties)\n",
+                             (unsigned long long)va);
+            });
+            return refuse(base, bytes);
+        }
+        const std::uint32_t types = host.memoryTypeBits & req.memoryTypeBits;
+        VkImportMemoryHostPointerInfoEXT import{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+        import.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        import.pHostPointer = base_address;
+        VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, &import};
+        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        for (const VkMemoryPropertyFlags want :
+             {VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+              VkMemoryPropertyFlags(0)}) {
+            for (std::uint32_t i = 0; i < memory.memoryTypeCount && !mem; ++i) {
+                if (!(types & (1u << i)) || (memory.memoryTypes[i].propertyFlags & want) != want) continue;
+                VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                              need_bda ? static_cast<const void*>(&flags) : &import};
+                allocate.allocationSize = bytes;
+                allocate.memoryTypeIndex = i;
+                if (vk.vkAllocateMemory(info.device, &allocate, nullptr, &mem) != VK_SUCCESS) mem = VK_NULL_HANDLE;
+            }
+            if (mem) break;
+        }
+        if (!mem) {
+            vk.vkDestroyBuffer(info.device, imported, nullptr);
+            return refuse(base, bytes);
+        }
+        if (vk.vkBindBufferMemory(info.device, imported, mem, 0) != VK_SUCCESS) {
+            vk.vkFreeMemory(info.device, mem, nullptr);
+            vk.vkDestroyBuffer(info.device, imported, nullptr);
+            return refuse(base, bytes);
+        }
+        std::uint64_t bda = 0;
+        if (need_bda && vk.vkGetBufferDeviceAddress) {
+            VkBufferDeviceAddressInfo a{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+            a.buffer = imported;
+            bda = vk.vkGetBufferDeviceAddress(info.device, &a);
+        }
+        TitleMemory::Range r;
+        r.base = base;
+        r.size = bytes;
+        r.device_address = bda;
+        r.buffer = imported;
+        r.memory = mem;
+        title_memory_.ranges.push_back(r);
+        static std::atomic<unsigned> imported_logged{0};
+        if (imported_logged.fetch_add(1) < 24)
+            std::fprintf(stderr, "[rt] d3d12: title memory va=0x%llx + %llu imported (device address 0x%llx)\n",
+                         (unsigned long long)base, (unsigned long long)bytes, (unsigned long long)bda);
+        offset = in_page;
+        buffer = imported;
+        if (device_address) *device_address = bda + in_page;
+        return true;
+    }
+
+    // The base a GFX10 buffer V# holds for console VA `va`: the shader adds heap_base to it, so it is the device
+    // address of the bytes minus heap_base. Arena ranges and upload/readback buffers already satisfy that (their
+    // VAs are chosen that way); a title-placed buffer or a title-memory import needs its own device address.
+    std::uint64_t shader_buffer_base(std::uint64_t va) {
+        if (!va) return va;
+        std::uint64_t device = 0;
+        if (context->buffer_device_address(va, device)) return device - arena.address;
+        std::uint64_t size = 1;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        if (title_memory_at(va, size, buffer, offset, &device)) return device - arena.address;
+        return va;
     }
 
     // The translator's output, loaded on first use.
@@ -5467,6 +5675,10 @@ public:
         arena.log = getenv_s(&length, log, "RECITY_ARENA_LOG") == 0 && length > 1 && log[0] != '0';
         state_.context->set_heap_base(arena.address);
         state_.context->set_zero_page(arena.buffer, 0, kArenaReserved);
+        state_.context->set_title_buffer_lookup(
+            [this](std::uint64_t va, std::uint64_t& size, VkBuffer& buffer, VkDeviceSize& offset) {
+                return state_.title_memory_at(va, size, buffer, offset);
+            });
         return true;
     }
 
@@ -6401,7 +6613,7 @@ public:
         std::memset(reinterpret_cast<void*>(destination.ptr), 0, kDescriptorSize);
         if (!desc || !desc->BufferLocation || !desc->SizeInBytes) return;
         recity::gfx10::Buffer buffer{};
-        buffer.address = desc->BufferLocation;
+        buffer.address = state_.shader_buffer_base(desc->BufferLocation);
         buffer.stride = 0;
         buffer.num_records = desc->SizeInBytes;
         buffer.format = recity::gfx10::format_from_vulkan(VK_FORMAT_R32_UINT);
@@ -6438,7 +6650,7 @@ public:
                 log_once("shader-resource view dimension not supported for buffer:", desc->ViewDimension);
                 return;
             }
-            const UINT64 base_va = const_cast<Resource*>(r)->GetGPUVirtualAddress();
+            const UINT64 base_va = state_.shader_buffer_base(const_cast<Resource*>(r)->GetGPUVirtualAddress());
             const UINT64 width = r->desc().Width;
             if (!base_va || !desc->Buffer.NumElements || (desc->Buffer.Flags & ~D3D12_BUFFER_SRV_FLAG_RAW)) return;
             recity::gfx10::Buffer buffer{};
@@ -6643,8 +6855,8 @@ public:
                 return;
             }
         }
-        const UINT64 va = resource->GetGPUVirtualAddress();
-        const UINT64 counter_va = counter ? counter->GetGPUVirtualAddress() : 0;
+        const UINT64 va = state_.shader_buffer_base(resource->GetGPUVirtualAddress());
+        const UINT64 counter_va = counter ? state_.shader_buffer_base(counter->GetGPUVirtualAddress()) : 0;
         if (!va || (counter && !counter_va)) return;
         g::Buffer buffer{};
         buffer.address = va + view.FirstElement * unit;
@@ -8861,6 +9073,14 @@ IUnknown* descriptor_heap_info(ID3D12DescriptorHeap* heap, D3D12_DESCRIPTOR_HEAP
     desc = d->raw_desc();
     gpu_base = d->gpu_base();
     return d->attached_device();
+}
+
+std::uint64_t root_descriptor_shader_va(IUnknown* device, std::uint64_t va) {
+    if (!device || !va) return va;
+    ID3D12Device* real = rt::d3d12_xs::device_proxy_real_device(device);
+    auto* d = Device::from<Device>(real ? real : device);
+    if (!d) return va;
+    return d->mutable_state().shader_buffer_base(va);
 }
 
 VkImage vulkan_image(ID3D12Resource* resource) {
