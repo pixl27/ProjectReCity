@@ -11,8 +11,8 @@
 //   dimension: 0 = 2D, 1 = 2D array, 2 = 3D, 3 = 1D (the translator's STORE_DIMS); class: 0 = float, 1 = uint, 2 = sint.
 //   bindings 20/21: sampled multisample 2D images / 2D arrays, 256 each (runtime SRVs).
 //   bindings 22/23 and 24/25 are their UINT and SINT equivalents on devices supporting those classes.
-// These are the default counts (BindlessFeatures::counts). size_bindings() sizes the 2D, sampler and storage arrays
-// from the device's limits instead; the shaders declare runtime arrays, so any count works for them.
+// These are the default counts (BindlessFeatures::counts). size_bindings() sizes the 2D, 2D-array, 3D, 1D, sampler
+// and storage arrays from the device's limits instead; the shaders declare runtime arrays, so any count works.
 //
 // A shader turns a T# or S# into an index through the hash table (descriptor_table.h) and uses that index in
 // whichever binding the instruction calls for: the sampled array of the image's dimension, or one of its storage
@@ -199,6 +199,12 @@ struct SetLayout {
 // 3-6 MiB (93793 descriptors on an RTX 5070).
 inline constexpr std::uint32_t max_2d_images = 65536;
 inline constexpr std::uint32_t max_storage_indices = 4096;  // in each storage array, at most its dimension's images
+// What the 2D-array, 3D and 1D image arrays grow to past their defaults (step 3): during a boot the title overran
+// the default counts (the 3D array hit its 256: "a bindless image array is full; dimension 2"), and every texture
+// past the end had no descriptor.
+inline constexpr std::uint32_t max_2d_array_images = 16384;
+inline constexpr std::uint32_t max_3d_images = 2048;
+inline constexpr std::uint32_t max_1d_images = 2048;
 // A full D3D12 shader-visible sampler heap (2048) and room for literal and static S#s, within what the device can
 // create (maxSamplerAllocationCount, at least 4000) less the samplers that are not in the set.
 inline constexpr std::uint32_t max_samplers = 4096;
@@ -206,16 +212,17 @@ inline constexpr std::uint32_t reserved_samplers = 64;
 // Growth leaves this many descriptors of each limit to the other sets of a pipeline layout.
 inline constexpr std::uint32_t growth_headroom = 64;
 
-// Sizes the 2D image, sampler and storage arrays from the device's limits: the update-after-bind ones with
-// features.update_after_bind, the plain ones otherwise. Every binding is visible to every stage, so the per-stage
-// limits apply to the whole set; fragment outputs count as stage resources (D3D12 allows eight render targets) and
-// standalone samplers do not, though they count in an update-after-bind pool.
+// Sizes the sampled-image (2D, 2D-array, 3D, 1D), sampler and storage arrays from the device's limits: the
+// update-after-bind ones with features.update_after_bind, the plain ones otherwise. Every binding is visible to
+// every stage, so the per-stage limits apply to the whole set; fragment outputs count as stage resources (D3D12
+// allows eight render targets) and standalone samplers do not, though they count in an update-after-bind pool.
 //   1. The default counts, or as much of them as the device holds: samplers, then storage, then 2D images.
 //   2. The MS pairs that fit beside them (limit_ms_bindings, which may turn classes off).
 //   3. Growth towards the maximums above, in the same order, within maxPerSetDescriptors. That limit only says
 //      what is sure to work (vkGetDescriptorSetLayoutSupport may allow more), so it never shrinks step 1.
 // A storage array holds the smaller of the storage count and its dimension's images: add_image never gives a
-// storage view an index past the sampled array. The other bindings keep their default counts.
+// storage view an index past the sampled array. The MS pairs are sized by limit_ms_bindings; the table binding
+// keeps its count of 1.
 // layout_supported, when given, answers vkGetDescriptorSetLayoutSupport for set 0 at the counts in its argument:
 // step 3 then also grows past maxPerSetDescriptors where the device says the layout works (Intel's Xe-LP reports
 // 6159 and supports the full sizes, D3D-219). It is asked only once the sum is above maxPerSetDescriptors.
@@ -243,10 +250,17 @@ inline bool size_bindings(BindlessFeatures& features, const VkPhysicalDeviceLimi
     auto& counts = features.counts;
     counts = default_counts();
     std::uint32_t images = 1, samplers = 1, storage = 1;
+    // The 2D-array, 3D and 1D arrays keep their default counts until step 3 grows them.
+    std::uint32_t arrays = bindings[sampled_binding(ImageDimension::dim_2d_array)].count;
+    std::uint32_t volumes = bindings[sampled_binding(ImageDimension::dim_3d)].count;
+    std::uint32_t lines = bindings[sampled_binding(ImageDimension::dim_1d)].count;
     // Until the end the 2D storage arrays are not capped by the 2D images, which grow after them: capping can only
     // take descriptors away.
     const auto apply = [&](bool final) {
         counts[sampled_binding(ImageDimension::dim_2d)] = images;
+        counts[sampled_binding(ImageDimension::dim_2d_array)] = arrays;
+        counts[sampled_binding(ImageDimension::dim_3d)] = volumes;
+        counts[sampled_binding(ImageDimension::dim_1d)] = lines;
         counts[sampler_binding] = samplers;
         for (std::uint32_t d = 0; d < 4; ++d) {
             const auto dimension = ImageDimension(d);
@@ -304,6 +318,9 @@ inline bool size_bindings(BindlessFeatures& features, const VkPhysicalDeviceLimi
         limits.maxSamplerAllocationCount - std::min(limits.maxSamplerAllocationCount, reserved_samplers);
     grow(samplers, std::max(samplers, std::min(max_samplers, creatable)), growth_headroom, set_limit);
     grow(images, std::max(images, max_2d_images), growth_headroom, set_limit);
+    grow(arrays, std::max(arrays, max_2d_array_images), growth_headroom, set_limit);
+    grow(volumes, std::max(volumes, max_3d_images), growth_headroom, set_limit);
+    grow(lines, std::max(lines, max_1d_images), growth_headroom, set_limit);
     grow(storage, std::max(storage, max_storage_indices), growth_headroom, set_limit);
     apply(true);
     return full;

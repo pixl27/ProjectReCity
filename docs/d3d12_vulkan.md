@@ -605,11 +605,15 @@ side inwards:
     `maxPerStageUpdateAfterBindResources`, `maxUpdateAfterBindDescriptorsInAllPools`), or the plain limits for a
     set without update-after-bind. It starts from the default counts below (4096 sampled 2D images, 1024
     samplers, 1024 2D-array, 256 1D, 256 3D and 256 per storage array). Where a limit is lower, it clamps the
-    sampler, storage and 2D arrays, in that order, and the device logs it. Next come the MS pairs that fit. Then it
-    grows the arrays, in the same order, towards the maximums:
+    sampler, storage and 2D arrays, in that order, and the device logs it. Next come the MS pairs that fit. The
+    2D-array, 3D and 1D arrays keep their default counts until the growth. Then it grows the arrays, in this
+    order, towards the maximums:
     - samplers: up to 4096, and at most `maxSamplerAllocationCount` less 64 for samplers outside the set. That
       covers a full 2048-sampler D3D12 heap plus room for literal and static S#s.
     - 2D images: up to 65536.
+    - 2D-array images: up to 16384.
+    - 3D images: up to 2048.
+    - 1D images: up to 2048.
     - storage arrays: up to 4096 each.
 
     Growth leaves 64 descriptors of each limit to the other sets of a pipeline layout. It also stays within
@@ -625,10 +629,10 @@ side inwards:
     the last free index, `CreateShaderResourceView` and `CreateSampler` log once that the array is full, and a
     shader reads the fallback. `d3d12_descriptor_test` then fills each short array to its last index and checks that
     the next view and sampler are refused.
-    The other arrays keep their default counts. On an RTX 5070 (driver 621.24, 1048576 of each type
-    and 4000 samplers) the set has 65536 2D images, 3936 samplers and 4096 storage indices in 2D: 93793
-    descriptors, 3-6 MiB at 32-64 bytes a descriptor. The device prints the counts it chose, and
-    `bindless_sizing_test` checks the rules on synthetic limits.
+    On an RTX 5070 (driver 621.24, 1048576 of each type and 4000 samplers) the set has 65536 2D images, 3936
+    samplers, 16384 2D-array, 2048 3D and 2048 1D images and 4096 storage indices in 2D: 134497 descriptors,
+    4-8 MiB at 32-64 bytes a descriptor. The device prints the counts it chose, and `bindless_sizing_test` checks
+    the rules on synthetic limits.
   - An image has one index in its dimension (2D, 2D array, 3D, 1D, 2DMS or 2DMS array), shared by the
     bindings for that dimension. The runtime adds sampled-image bindings in pairs for 2DMS and 2DMS array:
     20/21 for floating-point and normalized color, 22/23 for unsigned integers, and 24/25 for signed integers.
@@ -1687,11 +1691,11 @@ The layer's descriptor model:
   and its descriptor resolves to the fallback. A clamp at or below the first mip needs no extension. Above the
   last mip, the view retains its dimensions and maps sampled channels to zero while preserving constant channels.
 - Set 0 is a fixed bindless layout, sized once when the device creates it. The defaults are 4096 sampled 2D
-  images, 1024 samplers, 1024 2D-array images, 256 1D, 256 3D and 256 per storage dimension/class. The 2D, sampler and
-  storage arrays grow to what the device's limits allow, up to 65536, 4096 and 4096 (see `vulkan_bindless.h`
-  above). The set is not recreated to grow, because recreating it would invalidate the pipeline
-  layouts built on it. Use `UPDATE_AFTER_BIND` and `PARTIALLY_BOUND` so a new view does not require rewriting
-  every descriptor; without those features, rebuild the set when it changes.
+  images, 1024 samplers, 1024 2D-array images, 256 1D, 256 3D and 256 per storage dimension/class. The 2D,
+  2D-array, 3D, 1D, sampler and storage arrays grow to what the device's limits allow, up to 65536, 16384, 2048,
+  2048, 4096 and 4096 (see `vulkan_bindless.h` above). The set is not recreated to grow, because recreating it
+  would invalidate the pipeline layouts built on it. Use `UPDATE_AFTER_BIND` and `PARTIALLY_BOUND` so a new view
+  does not require rewriting every descriptor; without those features, rebuild the set when it changes.
 - The command buffer binds set 0 once; descriptor-heap changes only update the arrays and the hash table.
 
 **Descriptor lifetime.** A bindless index may be referenced by in-flight command buffers after the resource is
