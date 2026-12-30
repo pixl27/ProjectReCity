@@ -79,6 +79,11 @@ if(WIN32 AND RECITY_BUILD_WINDOWS_RUNTIME)
   target_include_directories(host_cpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_compile_options(host_cpu_test PRIVATE /W4 /permissive- /utf-8)
 
+  # Host CPU instruction emulation (src/host_instructions.h): decode CLWB/CLZERO/MONITORX/MWAITX/EXTRQ/INSERTQ.
+  add_executable(host_instructions_test test/host_instructions_test.cpp src/host_instructions.cpp)
+  target_include_directories(host_instructions_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_options(host_instructions_test PRIVATE /W4 /permissive- /utf-8)
+
   # XTaskQueue/XAsync from microsoft/libHttpClient (MIT), vendored in third_party/xtaskqueue; shims/xtaskqueue/pch.h
   # stands in for libHttpClient's pch.h so only the task queue builds. Used by the xgameruntime shim.
   set(XTASKQUEUE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/xtaskqueue)
@@ -110,6 +115,7 @@ if(WIN32 AND RECITY_BUILD_WINDOWS_RUNTIME)
   add_executable(gta6rt
     src/main.cpp
     src/host_cpu.cpp
+    src/host_instructions.cpp
     src/pe_loader.cpp
     shims/registry.cpp
     shims/file_system.cpp
@@ -1287,6 +1293,9 @@ if(BUILD_TESTING)
   endif()
   if(WIN32 AND TARGET host_cpu_test)
     add_test(NAME host_cpu COMMAND host_cpu_test)
+  endif()
+  if(WIN32 AND TARGET host_instructions_test)
+    add_test(NAME host_instructions COMMAND host_instructions_test)
   endif()
   if(WIN32 AND TARGET root_signature_oracle_test)
     add_test(NAME root_signature_oracle COMMAND root_signature_oracle_test)
