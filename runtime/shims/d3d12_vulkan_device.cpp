@@ -2210,6 +2210,26 @@ public:
             create.format_list.pNext = info.pNext;
             info.pNext = &create.format_list;
         }
+        if (view_formats_.empty() && !format.uint_backed) {
+            // A typed RGBA8/BGRA8 UNORM or SRGB texture may take views in its sibling: the console title renders
+            // a UNORM RTV into an SRGB texture (the pair is Vulkan-compatible, so the image is made mutable).
+            VkFormat sibling = VK_FORMAT_UNDEFINED;
+            switch (format.format) {
+            case VK_FORMAT_R8G8B8A8_UNORM: sibling = VK_FORMAT_R8G8B8A8_SRGB; break;
+            case VK_FORMAT_R8G8B8A8_SRGB: sibling = VK_FORMAT_R8G8B8A8_UNORM; break;
+            case VK_FORMAT_B8G8R8A8_UNORM: sibling = VK_FORMAT_B8G8R8A8_SRGB; break;
+            case VK_FORMAT_B8G8R8A8_SRGB: sibling = VK_FORMAT_B8G8R8A8_UNORM; break;
+            default: break;
+            }
+            if (sibling != VK_FORMAT_UNDEFINED) {
+                view_formats_ = {format.format, sibling};
+                info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+                create.format_list.viewFormatCount = std::uint32_t(view_formats_.size());
+                create.format_list.pViewFormats = view_formats_.data();
+                create.format_list.pNext = info.pNext;
+                info.pNext = &create.format_list;
+            }
+        }
         const std::uint32_t samples = info.samples;
         // Textures the CPU reads and writes (WriteToSubresource/ReadFromSubresource) copy on the host when they can.
         // (A D24 texture stored as D32 goes through the staged copy: the host copy would not convert. Nor would it
@@ -6274,7 +6294,16 @@ public:
                 const bool listed = requested == rd.Format ||
                                     (r && r->has_view_format_list() &&
                                      r->allows_view_format(vulkan_format(requested, false).format));
-                if (typeless_color || cast_listed ||
+                // A UNORM or SRGB texture may be viewed in its sibling: the console title renders a UNORM RTV
+                // into an SRGB texture (or the other way round).
+                const auto srgb_pair_of = [](DXGI_FORMAT a, DXGI_FORMAT b) {
+                    return (a == DXGI_FORMAT_R8G8B8A8_UNORM && b == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ||
+                           (a == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB && b == DXGI_FORMAT_R8G8B8A8_UNORM) ||
+                           (a == DXGI_FORMAT_B8G8R8A8_UNORM && b == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) ||
+                           (a == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB && b == DXGI_FORMAT_B8G8R8A8_UNORM);
+                };
+                const bool srgb_pair = requested != rd.Format && listed && srgb_pair_of(rd.Format, requested);
+                if (typeless_color || cast_listed || srgb_pair ||
                     (requested != rd.Format && listed && rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM)) {
                     const bool msaa = rd.SampleDesc.Count > 1;
                     const bool plain_1d = !msaa && desc && desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE1D;
