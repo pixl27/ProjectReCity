@@ -1785,6 +1785,13 @@ if(TARGET Vulkan::Headers)
     target_compile_definitions(d3d12_vulkan_device_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_vulkan_device_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_vulkan_device COMMAND d3d12_vulkan_device_test)
+    # The running pipeline-cache saver (two isolated child processes beside their own cache path).
+    add_executable(pipeline_cache_saver_test test/pipeline_cache_saver_test.cpp)
+    target_link_libraries(pipeline_cache_saver_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_compile_definitions(pipeline_cache_saver_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(pipeline_cache_saver_test PRIVATE /W4 /permissive- /utf-8)
+    add_test(NAME pipeline_cache_saver COMMAND pipeline_cache_saver_test)
+    set_tests_properties(pipeline_cache_saver PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
     add_executable(d3d12_buffer_tiles_test test/d3d12_buffer_tiles_test.cpp)
     target_link_libraries(d3d12_buffer_tiles_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)

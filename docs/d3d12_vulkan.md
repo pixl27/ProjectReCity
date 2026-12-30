@@ -2050,6 +2050,13 @@ Pipeline creation:
 - Pipeline caches: graphics and compute PSOs use one `VkPipelineCache` per device. On first use the runtime reads
   the `pipelines` build stage's `pipeline_cache.bin` beside the executable if its Vulkan header matches the device
   and pipeline-cache UUID. When the file is absent or incompatible, the runtime starts with an empty cache.
+  While it runs, a background writer wakes every ten seconds and, when pipelines were created since its last
+  write, saves the cache back to that file through a temporary file renamed over it, so a run that ends while
+  saving leaves the previous file intact. The driver takes minutes on the largest ray-tracing pipelines, and a
+  run that ends early leaves what it did compile to the next one. On Linux, a cache written by the native
+  `vk_pipeline_check` was not reused by the Wine-hosted runtime (the driver compiled the same pipeline
+  differently in the two processes; the pipeline key matched but its option hash did not), while the runtime's
+  own file does match.
   The offline checker matches the runtime's layout and subgroup request for compute shaders with no descriptor
   bindings and the standard 144-byte push-constant range.
   `GetCachedBlob` records the vendor, device, driver version, `pipelineCacheUUID` and a SHA-256 of the description
