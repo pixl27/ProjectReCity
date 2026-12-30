@@ -245,6 +245,14 @@ struct Format {
     bool rgb96 = false;
 };
 
+// Xbox-only DXGI_FORMAT values (the PC dxgiformat.h has no names for them; DirectXTK's spritefontdump lists
+// 116-120 as Xbox formats). 118-120 are the D16_UNORM_S8_UINT family: 118 is the typed depth-stencil format,
+// 119 and 120 are its depth- and stencil-plane shader view formats (like R24_UNORM_X8_TYPELESS and
+// X24_TYPELESS_G8_UINT for D24S8).
+constexpr DXGI_FORMAT kDxgiFormatD16UnormS8Uint = static_cast<DXGI_FORMAT>(118);
+constexpr DXGI_FORMAT kDxgiFormatR16UnormX8Typeless = static_cast<DXGI_FORMAT>(119);
+constexpr DXGI_FORMAT kDxgiFormatX16TypelessG8Uint = static_cast<DXGI_FORMAT>(120);
+
 // 96-bit textures are always RGBA32 images, even where the GPU has an RGB32 one (most have none with optimal
 // tiling): D3D12 places subresources at multiples of 512 bytes, Vulkan wants a copy's buffer offset to be a
 // multiple of the 12-byte texel (VUID-vkCmdCopyBufferToImage-dstImage-07975), so copies need the repack either
@@ -359,6 +367,10 @@ Format vulkan_format(DXGI_FORMAT format, bool depth) {
     case DXGI_FORMAT_D16_UNORM: return {VK_FORMAT_D16_UNORM, d};
     case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return {VK_FORMAT_D32_SFLOAT_S8_UINT, ds};
     case DXGI_FORMAT_D24_UNORM_S8_UINT: return {VK_FORMAT_D24_UNORM_S8_UINT, ds};
+    // Xbox D16_UNORM_S8_UINT: no GPU measured here offers VK_FORMAT_D16_UNORM_S8_UINT for depth-stencil
+    // attachment, so the family is stored as D24_UNORM_S8_UINT (the same 4-byte texel with more depth bits);
+    // texture_format applies the existing D24->D32 fallback where even D24 is unavailable.
+    case kDxgiFormatD16UnormS8Uint: return {VK_FORMAT_D24_UNORM_S8_UINT, ds};
     case DXGI_FORMAT_R32_TYPELESS:
         return depth ? Format{VK_FORMAT_D32_SFLOAT, d, true} : Format{VK_FORMAT_R32_SFLOAT, color, true};
     case DXGI_FORMAT_R16_TYPELESS:
@@ -1465,6 +1477,7 @@ DXGI_FORMAT format_family(DXGI_FORMAT format) {
     if (f == 88 || in(92, 93)) return DXGI_FORMAT_B8G8R8X8_TYPELESS;
     if (in(94, 96)) return DXGI_FORMAT_BC6H_TYPELESS;
     if (in(97, 99)) return DXGI_FORMAT_BC7_TYPELESS;
+    if (in(118, 120)) return kDxgiFormatD16UnormS8Uint;  // Xbox D16_UNORM_S8_UINT family
     return format;
 }
 
@@ -1473,7 +1486,8 @@ DXGI_FORMAT format_family(DXGI_FORMAT format) {
 bool depth_stencil_family(DXGI_FORMAT format) {
     const DXGI_FORMAT family = format_family(format);
     return family == DXGI_FORMAT_R32_TYPELESS || family == DXGI_FORMAT_R16_TYPELESS ||
-           family == DXGI_FORMAT_R24G8_TYPELESS || family == DXGI_FORMAT_R32G8X24_TYPELESS;
+           family == DXGI_FORMAT_R24G8_TYPELESS || family == DXGI_FORMAT_R32G8X24_TYPELESS ||
+           family == kDxgiFormatD16UnormS8Uint;
 }
 
 // ALLOW_RENDER_TARGET: the host refuses the families below and accepts the rest, D32_FLOAT, D16_UNORM,
@@ -1481,6 +1495,7 @@ bool depth_stencil_family(DXGI_FORMAT format) {
 // accepted by WARP); it is refused here, since Vulkan drivers rarely render to it.
 bool render_target_family(DXGI_FORMAT format) {
     switch (format_family(format)) {
+        case kDxgiFormatD16UnormS8Uint:
         case DXGI_FORMAT_R32G32B32_TYPELESS:
         case DXGI_FORMAT_R32G8X24_TYPELESS:
         case DXGI_FORMAT_R24G8_TYPELESS:
@@ -3215,10 +3230,11 @@ HRESULT parse_pipeline_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, Pipe
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1: {
             D3D12_DEPTH_STENCIL_DESC1 d{};
             take(d);
-            if (ok && d.DepthBoundsTestEnable) {
-                log_once("depth-bounds tests are not supported yet; stream subobject", int(type));
-                return E_NOTIMPL;
-            }
+            // D3D12_DEPTH_STENCIL_DESC1 carries only the enable; Min/MaxDepthBounds are dynamic (OMSetDepthBounds).
+            // OPTIONS21 reports DepthBoundsTestSupported FALSE and OMSetDepthBounds is not implemented, so the
+            // enable is accepted and ignored rather than refusing the whole pipeline.
+            if (ok && d.DepthBoundsTestEnable)
+                log_once("depth-bounds test enable ignored (unsupported); stream subobject", int(type));
             g.DepthStencilState = {d.DepthEnable, d.DepthWriteMask, d.DepthFunc, d.StencilEnable, d.StencilReadMask,
                                    d.StencilWriteMask, d.FrontFace, d.BackFace};
             break;
@@ -3227,10 +3243,8 @@ HRESULT parse_pipeline_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, Pipe
             D3D12_DEPTH_STENCIL_DESC2 d{};
             take(d);
             if (!ok) break;
-            if (d.DepthBoundsTestEnable) {
-                log_once("depth-bounds tests are not supported yet; stream subobject", int(type));
-                return E_NOTIMPL;
-            }
+            if (d.DepthBoundsTestEnable)
+                log_once("depth-bounds test enable ignored (unsupported); stream subobject", int(type));
             // Separate front and back stencil masks are not modelled (one read and one write mask per PSO).
             if (d.StencilEnable && (d.FrontFace.StencilReadMask != d.BackFace.StencilReadMask ||
                                     d.FrontFace.StencilWriteMask != d.BackFace.StencilWriteMask)) {
@@ -4675,6 +4689,7 @@ bool image_descriptor(const Resource& resource, const TextureView& view, recity:
     const bool stencil_format_fits =
         (view.format == DXGI_FORMAT_X24_TYPELESS_G8_UINT &&
          (desc.Format == DXGI_FORMAT_R24G8_TYPELESS || desc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT)) ||
+        (view.format == kDxgiFormatX16TypelessG8Uint && desc.Format == kDxgiFormatD16UnormS8Uint) ||
         (view.format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT &&
          (desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS || desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT));
     if (stencil && !stencil_format_fits) {
@@ -4734,6 +4749,8 @@ bool image_descriptor(const Resource& resource, const TextureView& view, recity:
             (desc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT &&
              (view.format == DXGI_FORMAT_UNKNOWN || view.format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS)) ||
             (desc.Format == DXGI_FORMAT_R24G8_TYPELESS && view.format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS) ||
+            (desc.Format == kDxgiFormatD16UnormS8Uint &&
+             (view.format == DXGI_FORMAT_UNKNOWN || view.format == kDxgiFormatR16UnormX8Typeless)) ||
             (desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT &&
              (view.format == DXGI_FORMAT_UNKNOWN || view.format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)) ||
             (desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS && view.format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS);
@@ -6718,6 +6735,17 @@ public:
                 view.layer_count = desc->Texture2DArray.ArraySize;
                 view.plane = desc->Texture2DArray.PlaneSlice;
                 break;
+            case D3D12_UAV_DIMENSION_TEXTURE3D:
+                // The T# holds the volume's depth and the hardware indexes W from 0: the views the title makes span
+                // the whole volume (FirstWSlice 0, WSize = the resource's depth). A slice range cannot be encoded;
+                // named once if one appears.
+                view.type = recity::gfx10::ImageType::image_3d;
+                view.first_mip = desc->Texture3D.MipSlice;
+                if (desc->Texture3D.FirstWSlice != 0 ||
+                    (desc->Texture3D.WSize != 0 && desc->Texture3D.WSize != r->desc().DepthOrArraySize))
+                    log_once("3D unordered-access view with a W slice range; first slice",
+                             int(desc->Texture3D.FirstWSlice));
+                break;
             default:
                 log_once("unordered-access view dimension not supported:", desc->ViewDimension);
                 return;
@@ -7815,6 +7843,9 @@ public:
             case DXGI_FORMAT_D24_UNORM_S8_UINT:
             case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
             case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+            case kDxgiFormatD16UnormS8Uint:
+            case kDxgiFormatR16UnormX8Typeless:
+            case kDxgiFormatX16TypelessG8Uint:
             case DXGI_FORMAT_NV12:
             case DXGI_FORMAT_P010:
             case DXGI_FORMAT_P016:
@@ -7844,8 +7875,9 @@ public:
             // formats P208/V208/V408 (130-132), and from 192 up; 189-191 are the sampler-feedback formats and
             // A4B4G4R4. UNKNOWN is a buffer format (raw and structured buffers).
             const UINT format_value = static_cast<UINT>(fs->Format);
+            const bool xbox_d16s8 = format_value >= 118 && format_value <= 120;
             if (format_value > static_cast<UINT>(DXGI_FORMAT_B4G4R4A4_UNORM) &&
-                (format_value < 189 || format_value > 191))
+                (format_value < 189 || format_value > 191) && !xbox_d16s8)
                 return d3d12_trace::result(method, E_FAIL);
             if (fs->Format == DXGI_FORMAT_UNKNOWN) {
                 fs->Support1 = D3D12_FORMAT_SUPPORT1_BUFFER;
@@ -7856,11 +7888,15 @@ public:
             // The host reports them as sampled 2D and cube textures with mips, the depth plane also filtered and
             // compared. Left out, as for the depth formats themselves: 1D, and multisample loads.
             const bool depth_plane = fs->Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS ||
-                                     fs->Format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+                                     fs->Format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
+                                     fs->Format == kDxgiFormatR16UnormX8Typeless;
             if (depth_plane || fs->Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT ||
-                fs->Format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT) {
+                fs->Format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT ||
+                fs->Format == kDxgiFormatX16TypelessG8Uint) {
                 const bool d24 = fs->Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS ||
-                                 fs->Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+                                 fs->Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT ||
+                                 fs->Format == kDxgiFormatR16UnormX8Typeless ||
+                                 fs->Format == kDxgiFormatX16TypelessG8Uint;
                 VkFormat family = vulkan_format(d24 ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
                                                 true).format;
                 if (family == VK_FORMAT_D24_UNORM_S8_UINT && !state_.depth_usable(family))
@@ -8089,7 +8125,8 @@ public:
             if (levels->Format == DXGI_FORMAT_R1_UNORM ||
                 !(format_id <= DXGI_FORMAT_B4G4R4A4_UNORM ||
                   (format_id >= DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE &&
-                   format_id <= DXGI_FORMAT_A4B4G4R4_UNORM)))
+                   format_id <= DXGI_FORMAT_A4B4G4R4_UNORM) ||
+                  (format_id >= 118 && format_id <= 120)))
                 return d3d12_trace::result(method, E_FAIL);
             levels->NumQualityLevels = 0;
             // TILED_RESOURCE asks about tiled (reserved, 64KB_UNDEFINED_SWIZZLE) textures. Measured natively on an
@@ -8942,6 +8979,8 @@ bool depth_stencil_resolve_supported(DXGI_FORMAT format, ID3D12Resource* dst, UI
     case DXGI_FORMAT_R32_FLOAT: family = DXGI_FORMAT_D32_FLOAT, named_plane = 0; break;
     case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: family = DXGI_FORMAT_D24_UNORM_S8_UINT, named_plane = 0; break;
     case DXGI_FORMAT_X24_TYPELESS_G8_UINT: family = DXGI_FORMAT_D24_UNORM_S8_UINT, named_plane = 1; break;
+    case kDxgiFormatR16UnormX8Typeless: family = kDxgiFormatD16UnormS8Uint, named_plane = 0; break;
+    case kDxgiFormatX16TypelessG8Uint: family = kDxgiFormatD16UnormS8Uint, named_plane = 1; break;
     case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: family = DXGI_FORMAT_D32_FLOAT_S8X24_UINT, named_plane = 0; break;
     case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT: family = DXGI_FORMAT_D32_FLOAT_S8X24_UINT, named_plane = 1; break;
     default: break;

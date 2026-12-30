@@ -263,11 +263,19 @@ int main() {
         bad = mesh_stream;
         bad.add(AsSubobject{.inner = vs});
         EXPECT(create(device.p, bad, refused) == E_NOTIMPL && !refused.p);
-        bad = mesh_stream;
-        D3D12_DEPTH_STENCIL_DESC1 bounds{};
-        bounds.DepthBoundsTestEnable = TRUE;
-        bad.add(DepthStencil1Subobject{.inner = bounds});
-        EXPECT(create(device.p, bad, refused) == E_NOTIMPL && !refused.p);
+        // Depth bounds are accepted and ignored: OPTIONS21 reports DepthBoundsTestSupported FALSE and
+        // OMSetDepthBounds is not implemented (docs/d3d12_vulkan.md).
+        {
+            Stream bounded = mesh_stream;
+            D3D12_DEPTH_STENCIL_DESC1 bounds{};
+            bounds.DepthBoundsTestEnable = TRUE;
+            bounded.add(DepthStencil1Subobject{.inner = bounds});
+            Ref<ID3D12PipelineState> bounds_pso;
+            const HRESULT bounds_hr = create(device.p, bounded, bounds_pso);
+            if (FAILED(bounds_hr))
+                std::fprintf(stderr, "depth bounds PSO: 0x%08lx\n", static_cast<unsigned long>(bounds_hr));
+            EXPECT(SUCCEEDED(bounds_hr) && bounds_pso.p);
+        }
 
         const D3D12_HEAP_PROPERTIES default_heap{D3D12_HEAP_TYPE_DEFAULT};
         const D3D12_HEAP_PROPERTIES upload_heap{D3D12_HEAP_TYPE_UPLOAD};
