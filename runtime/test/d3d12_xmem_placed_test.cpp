@@ -1,9 +1,9 @@
 // Xbox device slot 133 (CreatePlacedResourceX) on xmem physical pages that were mapped but never touched. xmem
-// commits physical pages on first touch, so such a range is still reserved when the title places a buffer on it, and
-// the Vulkan layer's import (rt::d3d12::create_buffer_at_host_address) refuses reserved pages and answers with its
-// fallback buffer, which the CPU's writes never reach. With rt::xmem::commit_physical_range registered as the slot's
-// pages hook (rt::d3d12_xs::set_placed_at_va_pages_hook, as gta6rt does), the pages are committed first: the buffer's
-// GPU VA is the window itself and a GPU copy reads what the CPU writes there afterwards.
+// commits physical pages on first touch, so such a range is still reserved when the title places a buffer on it. The
+// Vulkan layer's import (rt::d3d12::create_buffer_at_host_address) commits the reserved pages itself and imports
+// them: the buffer's GPU VA is the window itself and a GPU copy reads what the CPU writes there afterwards. With
+// rt::xmem::commit_physical_range registered as the slot's pages hook (rt::d3d12_xs::set_placed_at_va_pages_hook, as
+// gta6rt does), the pages are committed before the handler runs, with the same result.
 // Needs VK_EXT_external_memory_host (skipped otherwise). No shaders or game data.
 #include "vk_test_device.h"
 #include "../shims/d3d12_com.h"
@@ -113,15 +113,17 @@ int run(ID3D12Device* real, void* device) {
     desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x1);  // the Xbox row-major word
     const auto window_va = reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(window);
 
-    // Without the hook the reserved pages are refused and the fallback answers.
+    // Without the hook the layer commits the reserved pages itself before importing them.
     rt::d3d12_xs::set_placed_at_va_pages_hook(nullptr);
     {
-        Ref<ID3D12Resource> fallback;
-        EXPECT(place(device, window, desc, &fallback.p) == S_OK && fallback.p);
-        EXPECT(fallback->GetGPUVirtualAddress() != window_va);
-        EXPECT(state_is(window, MEM_RESERVE));
+        Ref<ID3D12Resource> buffer;
+        EXPECT(place(device, window, desc, &buffer.p) == S_OK && buffer.p);
+        EXPECT(state_is(window, MEM_COMMIT) && state_is(window + size - 1, MEM_COMMIT));
+        EXPECT(buffer->GetGPUVirtualAddress() == window_va);
+        for (UINT64 i = 0; i < size; ++i) window[i] = static_cast<std::uint8_t>(i * 131u + 7u);
+        if (gpu_reads_cpu_writes(real, buffer.p, window, size)) return 1;
     }
-    std::printf("%s: untouched physical pages without the hook: still reserved, fallback buffer\n", who);
+    std::printf("%s: untouched physical pages without the hook: the layer commits and imports them itself\n", who);
 
     // With it the range is committed first and imported.
     rt::d3d12_xs::set_placed_at_va_pages_hook(&rt::xmem::commit_physical_range);

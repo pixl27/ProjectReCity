@@ -15,6 +15,8 @@
 #include "d3d12_trace.h"
 #include "d3d12_xs_device.h"
 #include "dxgi_com.h"
+#include "xbox_texture_layout.h"
+#include "xg_xs.h"
 #include "../src/arena_size.h"
 #include "../src/gfx10_descriptors.h"
 #include "../src/depth24_fragment.h"
@@ -43,6 +45,7 @@
 #include <bit>
 #include <cctype>
 #include <climits>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -1774,6 +1777,27 @@ private:
     bool console_addressed_ = false;
 };
 
+// The placed linear textures on the title's pages (Xbox device slot 133, layout 0x100): the title uploads into
+// those pages through xg_xs texture computer slot 8, before or after it places the resource (both orders seen),
+// so the VkImage's copy is refreshed on each write. The registry is process-wide (the hook has no device
+// argument). The lock is not held across the refresh: the hook claims the matching entry (`refreshing`) and the
+// destructor's unregister, which runs before the resource's fields go away, waits for the claim to end.
+class Resource;
+struct HostTexturePages {
+    const std::uint8_t* base = nullptr;
+    std::uint64_t bytes = 0;
+    Resource* resource = nullptr;
+    bool refreshing = false;  // the slot 8 hook claimed the entry and is refreshing its image with the lock released
+    bool removing = false;    // the resource is being destroyed; the hook skips the entry and the destructor waits
+};
+std::mutex g_host_texture_mutex;
+std::condition_variable g_host_texture_done;
+std::vector<HostTexturePages> g_host_texture_pages;
+
+void register_host_texture(Resource* resource, const std::uint8_t* base, std::uint64_t bytes);
+void unregister_host_texture(Resource* resource);
+void title_texture_pages_written(const void* destination, std::uint64_t offset, std::uint32_t size);
+
 class Resource final
     : public Child<Resource, ID3D12ResourceStubs, ID3D12Object, ID3D12DeviceChild, ID3D12Pageable, ID3D12Resource> {
 public:
@@ -1791,6 +1815,7 @@ public:
         : device_(device), desc_(desc), heap_(heap), heap_flags_(heap_flags), placed_(true), va_(placed_va) {}
 
     ~Resource() override {
+        unregister_host_texture(this);
         if (accel_) {
             device_.context->unregister_acceleration_structure(gpu_va_);
             if (buffer_va_ && buffer_va_ != gpu_va_) device_.context->unregister_acceleration_structure(buffer_va_);
@@ -2007,6 +2032,14 @@ public:
             MEMORY_BASIC_INFORMATION region{};
             if (!VirtualQuery(static_cast<const char*>(base_address) + at, &region, sizeof(region)) ||
                 region.State != MEM_COMMIT || (region.Protect & (PAGE_WRITECOMBINE | PAGE_NOCACHE))) {
+                // A console title's pages may sit in a reserved range it commits on first touch (xmem); commit the
+                // page ourselves before giving up on the import.
+                const std::uintptr_t page_at = (base + at) & ~static_cast<std::uintptr_t>(4095);
+                const SIZE_T page_len = std::min<SIZE_T>(4096 - ((base + at) & 4095), SIZE_T(bytes - at));
+                if (region.State == MEM_RESERVE && !region.Protect &&
+                    VirtualAlloc(reinterpret_cast<void*>(page_at), page_len, MEM_COMMIT, PAGE_READWRITE)) {
+                    continue;
+                }
                 importable = false;
                 break;
             }
@@ -2080,6 +2113,53 @@ public:
         binding.va = va_;
         device_.context->add_resource(id(), binding);
         return S_OK;
+    }
+
+    // The pages of a placed buffer could not be imported (create_host_buffer): the fallback committed buffer still
+    // answers to the console VA the title placed it at, so vertex/index/indirect and other VA lookups find it.
+    void adopt_host_va(void* address) {
+        if (!address || image_) return;
+        const auto va = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(address));
+        recity::ResourceBinding binding{};
+        binding.buffer = buffer_ ? buffer_ : device_.arena.buffer;
+        binding.buffer_offset = buffer_ ? 0 : arena_offset_;
+        binding.size = desc_.Width;
+        binding.va = va;
+        device_.context->add_resource(id(), binding);
+        va_ = va;
+    }
+
+    // A placed linear texture (Xbox device slot 133, layout 0x100) lives on the title's pages: the VkImage holds a
+    // copy of them. The title uploads through xg_xs texture computer slot 8 around the placement: it may write the
+    // pages before the resource exists (the initial refresh copies them) or afterwards (the pages are registered
+    // here and every write refreshes the subresources it touches). A range that is not committed yet is skipped;
+    // the write that commits it refreshes it.
+    void bind_host_pages(const std::uint8_t* pages, const rt::xbox_texture::LinearTexture& texture) {
+        if (!image_ || host_pages_) return;
+        host_pages_ = pages;
+        host_texture_ = texture;
+        log_once("a title-placed linear texture (device slot 133, layout 0x100) copies the title's pages into its image",
+                 0);
+        register_host_texture(this, pages, texture.bytes);
+        refresh_host_pages(0, texture.bytes);
+    }
+
+    void refresh_host_pages(std::uint64_t start, std::uint64_t end) {
+        if (!host_pages_ || !image_) return;
+        if (end > host_texture_.bytes) end = host_texture_.bytes;
+        if (start >= end) return;
+        const std::uint32_t count = rt::xbox_texture::subresource_count(host_texture_);
+        for (std::uint32_t sub = 0; sub < count; ++sub) {
+            rt::xbox_texture::SubresourceLayout sr;
+            if (!rt::xbox_texture::subresource_layout(host_texture_, sub, sr)) continue;
+            if (sr.offset + sr.size <= start || sr.offset >= end) continue;
+            const std::uint8_t* data = host_pages_ + sr.offset;
+            if (!host_pages_readable(data, sr.size)) continue;
+            const HRESULT hr = cpu_copy(true, sub, nullptr, const_cast<std::uint8_t*>(data), sr.row_pitch,
+                                        static_cast<UINT>(sr.slice_pitch));
+            if (FAILED(hr))
+                log_once("a placed linear texture's pages could not be copied into its image; HRESULT", int(hr));
+        }
     }
 
     HRESULT create_sparse_buffer() {
@@ -2349,6 +2429,12 @@ public:
     // WriteToSubresource/ReadFromSubresource.
     HRESULT STDMETHODCALLTYPE Map(UINT subresource, const D3D12_RANGE* read, void** data) override {
         if (image_) {
+            rt::xbox_texture::SubresourceLayout pages{};
+            if (data && host_pages_ && rt::xbox_texture::subresource_layout(host_texture_, subresource, pages)) {
+                *data = const_cast<std::uint8_t*>(host_pages_) + pages.offset;
+                host_pages_mapped_ = true;
+                return S_OK;
+            }
             VkImageSubresourceRange range{};
             return !data && cpu_visible() && subresource != recity::all_subresources &&
                            recity::image_range(binding_, subresource, range)
@@ -2360,7 +2446,15 @@ public:
         if (data) *data = mapped_;
         return S_OK;
     }
-    void STDMETHODCALLTYPE Unmap(UINT, const D3D12_RANGE*) override {}
+    void STDMETHODCALLTYPE Unmap(UINT subresource, const D3D12_RANGE* written) override {
+        if (image_ && host_pages_ && host_pages_mapped_) {
+            rt::xbox_texture::SubresourceLayout pages{};
+            if (rt::xbox_texture::subresource_layout(host_texture_, subresource, pages)) {
+                host_pages_mapped_ = false;
+                refresh_host_pages(pages.offset, pages.offset + pages.size);
+            }
+        }
+    }
 
     // CPU copies into and out of a texture subresource. D3D12 completes them before returning and leaves it to
     // the application to keep the GPU off the subresource meanwhile, so a blocking copy is the whole contract.
@@ -2413,6 +2507,22 @@ private:
         out.rows = (b.bottom - b.top + k - 1) / k;
         out.row_bytes = std::uint64_t((b.right - b.left + k - 1) / k) * out.block.bytes;
         out.slices = b.back - b.front;
+        return true;
+    }
+
+    // Whether every page of [at, at + bytes) is committed and readable (xmem commits on first touch, so a texture
+    // placed before its pages are written still has reserved pages).
+    static bool host_pages_readable(const std::uint8_t* at, std::uint64_t bytes) {
+        const auto start = reinterpret_cast<std::uintptr_t>(at);
+        for (std::uint64_t done = 0; done < bytes;) {
+            MEMORY_BASIC_INFORMATION region{};
+            if (!VirtualQuery(reinterpret_cast<const void*>(start + done), &region, sizeof(region)) ||
+                region.State != MEM_COMMIT || (region.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+                return false;
+            const auto end = reinterpret_cast<std::uintptr_t>(region.BaseAddress) + region.RegionSize;
+            if (end <= start + done) return false;
+            done = end - start;
+        }
         return true;
     }
 
@@ -2620,6 +2730,9 @@ private:
     bool sparse_image_ = false;
     bool placed_ = false;
     recity::ResourceBinding binding_{};  // a texture's, as registered with the context
+    const std::uint8_t* host_pages_ = nullptr;  // a placed linear texture's pages (bind_host_pages)
+    rt::xbox_texture::LinearTexture host_texture_{};
+    bool host_pages_mapped_ = false;  // Map handed host_pages_ out (a texture lock); Unmap refreshes the image from them
     bool host_transfer_ = false;          // created with VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT
     D3D12_GPU_VIRTUAL_ADDRESS va_ = 0;
     VkDeviceSize arena_offset_ = 0;
@@ -2779,6 +2892,74 @@ bool equal_semantic(const std::string& a, const char* b) {
 // A heap (section 3.3): a range of the GPU address arena, as large as the game asked for, so a placed buffer can
 // name any 64 KiB-aligned offset in it. Textures placed in it still get their own VkDeviceMemory; the offset is only
 // their key, which keeps optimal-tiling images out of the arena's memory type.
+void register_host_texture(Resource* resource, const std::uint8_t* base, std::uint64_t bytes) {
+    const std::lock_guard lock(g_host_texture_mutex);
+    g_host_texture_pages.push_back({base, bytes, resource});
+}
+
+// The resource destructor runs before its fields go away; when the hook is refreshing its image it waits for that
+// refresh to finish (and marks the entry so the hook skips it once the refresh ends).
+void unregister_host_texture(Resource* resource) {
+    std::unique_lock lock(g_host_texture_mutex);
+    for (;;) {
+        const auto it = std::find_if(g_host_texture_pages.begin(), g_host_texture_pages.end(),
+                                     [&](const HostTexturePages& entry) { return entry.resource == resource; });
+        if (it == g_host_texture_pages.end()) return;
+        if (!it->refreshing) {
+            g_host_texture_pages.erase(it);
+            return;
+        }
+        it->removing = true;
+        g_host_texture_done.wait(lock);
+    }
+}
+
+// xg_xs texture computer slot 8 copied `size` bytes into the title's pages at destination + offset. A placed linear
+// texture whose pages contain that range gets its VkImage refreshed. The registry lock is only held to find and
+// claim the entry: the refresh (a staged GPU copy) runs without it, with the claimed entry keeping the resource
+// alive; the destructor's unregister waits for the claim before erasing the entry.
+void title_texture_pages_written(const void* destination, std::uint64_t offset, std::uint32_t size) {
+    if (!destination || !size) return;
+    const auto start = reinterpret_cast<std::uintptr_t>(destination) + offset;
+    const auto end = start + size;
+    Resource* resource = nullptr;
+    std::uint64_t begin = 0, finish = 0;
+    {
+        std::unique_lock lock(g_host_texture_mutex);
+        HostTexturePages* hit = nullptr;
+        for (;;) {
+            for (HostTexturePages& entry : g_host_texture_pages) {
+                if (entry.removing) continue;
+                const auto base = reinterpret_cast<std::uintptr_t>(entry.base);
+                if (start < base || start >= base + entry.bytes) continue;
+                hit = &entry;
+                break;
+            }
+            if (!hit) return;
+            if (!hit->refreshing) break;
+            g_host_texture_done.wait(lock);  // another slot 8 write is refreshing it: wait, then look again
+            hit = nullptr;
+        }
+        const auto base = reinterpret_cast<std::uintptr_t>(hit->base);
+        hit->refreshing = true;
+        resource = hit->resource;
+        begin = start - base;
+        finish = end > base ? end - base : hit->bytes;
+    }
+    log_once("xg_xs texture computer slot 8 wrote into a placed linear texture's pages; its image is copied again", 0);
+    resource->refresh_host_pages(begin, finish);
+    {
+        const std::lock_guard lock(g_host_texture_mutex);
+        for (HostTexturePages& entry : g_host_texture_pages) {
+            if (entry.resource == resource) {
+                entry.refreshing = false;
+                break;
+            }
+        }
+        g_host_texture_done.notify_all();
+    }
+}
+
 class Heap final
     : public Child<Heap, ID3D12HeapStubs, ID3D12Object, ID3D12DeviceChild, ID3D12Pageable, ID3D12Heap> {
 public:
@@ -5019,6 +5200,7 @@ public:
         // standalone device gta6rt --run uses both come through here (found in review: registering only in
         // create_vulkan_device left the retail path without it).
         rt::d3d12_xs::set_placed_at_va_handler(&create_buffer_at_host_address);
+        rt::xg_xs::set_host_write_hook(&title_texture_pages_written);
         if (console_descriptor_heaps_enabled())
             rt::d3d12_xs::set_console_descriptor_heap_handler(&create_console_descriptor_heap);
         state_.info = info;
@@ -7130,15 +7312,16 @@ public:
     }
 
     HRESULT create_at_host_address(void* address, const D3D12_RESOURCE_DESC& desc, std::uint32_t layout, REFIID riid,
-                                   void** out) {
+                                   void** out, std::uint32_t xbox_layout) {
         constexpr auto method = "Xbox CreatePlacedResourceX (device slot 133)";
         if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-            // A texture is not placed on the title's pages yet: it gets an ordinary committed DEFAULT texture of the
-            // same description, as slot 76 gives one, so the title has its resource instead of asserting (found in
-            // review). What the title writes at `address` does not reach it.
-            log_once("a title-placed texture (device slot 133) is an ordinary committed texture, not the title's pages; "
-                     "dimension",
-                     int(desc.Dimension));
+            // A texture gets an ordinary committed DEFAULT texture of the same description, as slot 76 gives one, so
+            // the title has its resource instead of asserting (found in review). For the Xbox linear layout (0x100)
+            // the VkImage also holds a copy of the title's pages: copied here and refreshed on every xg_xs texture
+            // computer slot 8 write into the range (bind_host_pages). Any other layout's pages are not read.
+            log_once("a title-placed texture (device slot 133) becomes an ordinary committed texture; pages are copied "
+                     "only for the linear layout 0x100; layout",
+                     int(xbox_layout));
             // The title's barrier layout (slot 133's third argument, measured by @dracbat) is checked against the
             // description as CreateCommittedResource checks a state; one it refuses (or UNDEFINED) gives COMMON, so
             // the title still gets its texture. The image itself starts undefined either way: the first command that
@@ -7150,6 +7333,15 @@ public:
             if (FAILED(hr) && initial != D3D12_RESOURCE_STATE_COMMON)
                 hr = create_committed_validated(nullptr, &fallback, D3D12_HEAP_FLAG_NONE, &desc,
                                                 D3D12_RESOURCE_STATE_COMMON, nullptr, 0, nullptr, riid, out);
+            if (SUCCEEDED(hr) && xbox_layout == rt::xbox_texture::linear_layout && out && *out) {
+                rt::xbox_texture::LinearTexture host_texture;
+                if (rt::xbox_texture::make_linear_texture(static_cast<std::uint32_t>(desc.Dimension), desc.Width,
+                                                          desc.Height, desc.DepthOrArraySize, desc.MipLevels,
+                                                          static_cast<std::uint32_t>(desc.Format), host_texture)) {
+                    if (auto* resource = Resource::from<Resource>(static_cast<IUnknown*>(*out)))
+                        resource->bind_host_pages(static_cast<const std::uint8_t*>(address), host_texture);
+                }
+            }
             return d3d12_trace::result(method, hr);
         }
         D3D12_HEAP_PROPERTIES heap{};
@@ -7174,8 +7366,13 @@ public:
                      "the title's writes do not reach; HRESULT",
                      int(hr));
             const D3D12_HEAP_PROPERTIES fallback{D3D12_HEAP_TYPE_DEFAULT};
-            return d3d12_trace::result(method, create_committed(&fallback, D3D12_HEAP_FLAG_NONE, &desc,
-                                                                D3D12_RESOURCE_STATE_COMMON, 0, nullptr, riid, out));
+            const HRESULT fallback_hr = create_committed(&fallback, D3D12_HEAP_FLAG_NONE, &desc,
+                                                         D3D12_RESOURCE_STATE_COMMON, 0, nullptr, riid, out);
+            if (SUCCEEDED(fallback_hr) && out && *out) {
+                if (auto* resource = Resource::from<Resource>(static_cast<IUnknown*>(*out)))
+                    resource->adopt_host_va(address);
+            }
+            return d3d12_trace::result(method, fallback_hr);
         }
         return d3d12_trace::result(method, hand_out(resource, riid, out));
     }
@@ -8886,13 +9083,13 @@ const VulkanDeviceInfo* vulkan_device_info(ID3D12Device* device) {
 }
 
 HRESULT create_buffer_at_host_address(ID3D12Device* device, void* address, const D3D12_RESOURCE_DESC& desc,
-                                      std::uint32_t layout, REFIID riid, void** out) {
+                                      std::uint32_t layout, REFIID riid, void** out, std::uint32_t xbox_layout) {
     if (out) *out = nullptr;
     if (!device || !out) return E_POINTER;
     ID3D12Device* real = rt::d3d12_xs::device_proxy_real_device(device);
     auto* d = Device::from<Device>(real ? real : device);
     if (!d) return E_NOTIMPL;
-    return d->create_at_host_address(address, desc, layout, riid, out);
+    return d->create_at_host_address(address, desc, layout, riid, out, xbox_layout);
 }
 
 bool device_supports_ray_tracing(ID3D12Device* device) {

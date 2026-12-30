@@ -410,10 +410,12 @@ int check_levels() {
             static D3D12_RESOURCE_DESC seen_desc{};
             static GUID seen_iid{};
             static std::uint32_t seen_layout = 0;
+            static std::uint32_t seen_xbox_layout = 0;
             const xs::PlacedAtVaHandler handler = [](ID3D12Device* real_device, void* va,
                                                      const D3D12_RESOURCE_DESC& desc, std::uint32_t layout,
-                                                     REFIID iid, void** out) -> HRESULT {
+                                                     REFIID iid, void** out, std::uint32_t xbox_layout) -> HRESULT {
                 seen_layout = layout;
+                seen_xbox_layout = xbox_layout;
                 seen_real = real_device;
                 seen_va = va;
                 seen_desc = desc;
@@ -441,6 +443,7 @@ int check_levels() {
             EXPECT(seen_desc.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR && seen_desc.Width == 0x10000);
             EXPECT(std::memcmp(&seen_iid, &resource_iid, sizeof(GUID)) == 0);
             EXPECT(seen_layout == 0xFFFFFFFFu);  // the title's third word, passed through as the barrier layout
+            EXPECT(seen_xbox_layout == 0x1u);    // the Xbox layout word, kept beside the PC ROW_MAJOR
             EXPECT(xs::device_slot_overridden(133));
         }
 
@@ -460,9 +463,16 @@ int check_levels() {
                 hook_bytes = bytes;
                 return hook_result;
             };
-            const xs::PlacedAtVaHandler handler = [](ID3D12Device*, void*, const D3D12_RESOURCE_DESC&, std::uint32_t,
-                                                     REFIID, void** out) -> HRESULT {
+            static std::uint32_t texture_xbox_layout = 0;
+            static D3D12_TEXTURE_LAYOUT texture_pc_layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            const xs::PlacedAtVaHandler handler = [](ID3D12Device*, void*, const D3D12_RESOURCE_DESC& desc,
+                                                     std::uint32_t, REFIID, void** out,
+                                                     std::uint32_t xbox_layout) -> HRESULT {
                 handler_at = ++order;
+                if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                    texture_xbox_layout = xbox_layout;
+                    texture_pc_layout = desc.Layout;
+                }
                 *out = reinterpret_cast<void*>(0x1331);
                 return S_OK;
             };
@@ -495,9 +505,12 @@ int check_levels() {
             xbox_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
             xbox_desc.Width = 64;
             xbox_desc.Height = 64;
+            xbox_desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x102);  // the Xbox tiled word
             order = hook_at = handler_at = 0;
             const HRESULT texture_hr = place();
             EXPECT(texture_hr == S_OK && hook_at == 0 && handler_at == 1);
+            // A texture's description reaches the handler as UNKNOWN for the PC device, with the Xbox word beside it.
+            EXPECT(texture_pc_layout == D3D12_TEXTURE_LAYOUT_UNKNOWN && texture_xbox_layout == 0x102u);
 
             xs::set_placed_at_va_pages_hook(nullptr);
             xs::set_placed_at_va_handler(nullptr);

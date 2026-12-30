@@ -240,10 +240,11 @@ bool device_supports_ray_tracing(ID3D12Device* device);
 
 // Xbox device slot 133 (the console's CreatePlacedResourceX): a buffer on the caller's own pages at `address`, which
 // becomes its console VA. The pages are imported with VK_EXT_external_memory_host, so what the CPU writes there is
-// what the GPU reads. A buffer description only; E_NOTIMPL on a device that is not the Vulkan layer, without the
-// extension, or for a texture.
+// what the GPU reads. A texture is an ordinary committed texture; when `xbox_layout` is the Xbox linear word 0x100
+// it copies the linear subresources on those pages into its VkImage, refreshed whenever xg_xs texture computer slot
+// 8 writes into the range. E_NOTIMPL on a device that is not the Vulkan layer or without the extension (buffers).
 HRESULT create_buffer_at_host_address(ID3D12Device* device, void* address, const D3D12_RESOURCE_DESC& desc,
-                                      std::uint32_t layout, REFIID riid, void** out);
+                                      std::uint32_t layout, REFIID riid, void** out, std::uint32_t xbox_layout = 0);
 // The VkAccelerationStructureKHR registered for `va` on `device`, or VK_NULL_HANDLE. For tests.
 VkAccelerationStructureKHR vulkan_acceleration_structure(ID3D12Device* device, D3D12_GPU_VIRTUAL_ADDRESS va);
 
