@@ -1283,6 +1283,9 @@ public:
         if (!buffer_vas_.find(va, hit)) return false;
         const ResourceBinding* b = resolve(hit.id);
         if (!b || !b->buffer) return false;
+        // A device without bufferDeviceAddress (Vulkan < 1.2 and no VK_KHR_buffer_device_address) has no entry
+        // point: there is no device address to give and the buffer keeps its VA.
+        if (!vk.vkGetBufferDeviceAddress) return false;
         VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
         info.buffer = b->buffer;
         const VkDeviceAddress base = vk.vkGetBufferDeviceAddress(device_, &info);
