@@ -40,6 +40,7 @@
 #include <new>
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace rt::d3d12_xs {
 namespace {
@@ -145,6 +146,7 @@ const char* slot_name(unsigned slot) {
         case 62: return "Xbox CreateComputePipelineState";
         case 67: return "Xbox DeserializeComputePipelineStateX";
         case 73: return "Xbox CreateCommandListX -> PC CreateCommandList";
+        case 74: return "Xbox mapped-range registration (S_OK)";
         case 75: return "CreateCommandQueue1 -> queue proxy";
         case 76: return "Xbox resource creation";
         case 78: return "Xbox SetFrameIntervalX";
@@ -1852,6 +1854,44 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         return hr_to_u64(proxy_create_descriptor_heap(
             self, reinterpret_cast<const D3D12_DESCRIPTOR_HEAP_DESC*>(a1),
             reinterpret_cast<const IID*>(a2), reinterpret_cast<void**>(a3)));
+    } else if constexpr (Slot == 25) {
+        // GetResourceAllocationInfo returns a 16-byte struct. The console call passes the return buffer in
+        // RCX and the device proxy in RDX (docs/retail_boot_chain.md section 3.1 covers slot 26); detect the
+        // swapped call and invoke the PC method with (device, return buffer, mask, count, descs). The console
+        // description carries Xbox flag bits and an Xbox layout word, and may set depth-stencil and unordered
+        // access together; the PC device refuses that combination. Sanitize a copy like slots 76/133 do: keep the
+        // PC flags, drop unordered access on a depth-stencil resource, and replace the layout word.
+        note_slot(25);
+        const bool swapped = !rt::d3d12_xs::is_device_proxy(self) &&
+                             rt::d3d12_xs::is_device_proxy(reinterpret_cast<void*>(a1));
+        DeviceProxy* proxy = swapped ? reinterpret_cast<DeviceProxy*>(a1) : self;
+        void* ret = swapped ? reinterpret_cast<void*>(self) : reinterpret_cast<void*>(a1);
+        if (Slot >= proxy->slot_count) return 0;
+        using Fn = void* (WINAPI*)(ID3D12Device*, void*, UINT, UINT, const D3D12_RESOURCE_DESC*);
+        auto fn = reinterpret_cast<Fn>(proxy->real_vtable[25]);
+        const UINT count = static_cast<UINT>(a3);
+        const auto* descs = reinterpret_cast<const D3D12_RESOURCE_DESC*>(a4);
+        std::vector<D3D12_RESOURCE_DESC> fixed;
+        if (descs && count) {
+            fixed.assign(descs, descs + count);
+            constexpr std::uint32_t kPcResourceFlags = 0x5ff;
+            for (auto& d : fixed) {
+                const auto flags = static_cast<std::uint32_t>(d.Flags) & kPcResourceFlags;
+                const bool ds = (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+                d.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+                    ds ? (flags & ~static_cast<std::uint32_t>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) : flags);
+                d.Layout = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR
+                                                                          : D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            }
+        }
+        if (fn) fn(proxy->real, ret, static_cast<UINT>(a2), count, fixed.empty() ? descs : fixed.data());
+        return reinterpret_cast<std::uint64_t>(ret);
+    } else if constexpr (Slot == 74) {
+        // Console device slot 74: the title passes (mapped address, page count, out pointer) right after reserving
+        // the streaming pool; the PC slot 74 is ShaderCacheControl and refuses those arguments. Not measured;
+        // answer S_OK as the sibling layers do (five-star-recomp, Leonida notes).
+        note_slot(74);
+        return hr_to_u64(S_OK);
     } else if constexpr (Slot == 62) {
         return hr_to_u64(proxy_create_compute_pipeline_state(
             self, reinterpret_cast<const D3D12_COMPUTE_PIPELINE_STATE_DESC*>(a1), a2, a3,
@@ -2061,8 +2101,8 @@ ID3D12Device* device_proxy_real_device(const void* device) {
 
 bool device_slot_overridden(unsigned slot) {
     if (slot <= 2 || slot == 8 || slot == 9 || slot == 14 || slot == 31 || slot == 32 || slot == 34 || slot == 35 ||
-        slot == 36 || slot == 45 || slot == 46 || slot == 50 || slot == 62 || slot == 67 ||
-        slot == 75 || slot == 76 || slot == 133)
+        slot == 25 || slot == 36 || slot == 45 || slot == 46 || slot == 50 || slot == 62 || slot == 67 ||
+        slot == 74 || slot == 75 || slot == 76 || slot == 133)
         return true;
     const XboxDeviceSlotRoutes& routes = xbox_device_slot_routes();
     return slot == routes.frame_interval || slot == routes.schedule_event || slot == routes.wait_event ||

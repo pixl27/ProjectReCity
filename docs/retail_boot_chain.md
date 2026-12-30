@@ -103,6 +103,22 @@ mapper (#5378) or an imported host allocation.
 The proxy's slot table must also be longer than the title's highest slot. A shorter table leaves a null pointer,
 not an `E_NOTIMPL`.
 
+### 3.5 Console device slots 25 and 74
+
+Device slot 74 is a console-only call the title makes right after reserving its streaming pool, with `(mapped
+address, page count, out pointer)`. The PC slot 74 is `ID3D12Device9::ShaderCacheControl(kinds, control)`, which read
+those arguments as flags and refused them (`E_INVALIDARG`), tripping the title's HRESULT assert. The sibling layers
+answer `S_OK` without writing; the proxy now serves slot 74 that way and logs the first call.
+
+Device slot 25 `GetResourceAllocationInfo` takes the console struct-return shape like slot 26: the return buffer is
+in the first register and the device proxy in the second. It also sanitizes a copy of the console description before
+the PC call, as slots 76 and 133 do for resource creation: strips the Xbox flag bits above the PC ones (`& 0x5ff`),
+clears `ALLOW_UNORDERED_ACCESS` when `ALLOW_DEPTH_STENCIL` is set (the title sets both console flags), and replaces
+the Xbox layout word with `ROW_MAJOR` for buffers and `UNKNOWN` for textures. Without that, a 2560x1440
+`R32G8X24_TYPELESS` description with flags `0x80300006` and layout `0x102` was refused as invalid (`UINT64_MAX` from
+the PC device), tripping the title's size assert; the PC call now receives the sanitized copy and returns its real
+allocation size. `xs_proxy_mock_test --console-allocation-range` covers both slots.
+
 ## 4. What this does not show
 
 These are one run's first failures, not a list of what is missing. Every stand-in above is local and untested
