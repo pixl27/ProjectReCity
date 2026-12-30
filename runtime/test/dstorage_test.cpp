@@ -409,6 +409,33 @@ int main() {
         std::vector<std::uint8_t> back(kSpan, 0);
         check(rt::xmem::read_physical_pages(pages, 2, kOffset, back.data(), kSpan) && back == span_source,
               "the span lands across the two physical pages at the offset");
+
+        // (e2) A BCPack zero fill across a page-array destination fills one page chunk at a time; an unknown page
+        // handle fails E_INVALIDARG.
+        Request bpages{};
+        bpages.options = kSourceMemory | (7ull << 1) | kDestinationPages;
+        bpages.destination = reinterpret_cast<std::uint64_t>(pages);
+        bpages.destination_offset = kOffset;
+        bpages.destination_size = static_cast<std::uint32_t>(kSpan);
+        enqueue_request(queue, &bpages);
+        enqueue_status(queue, status, 0);
+        submit(queue);
+        check(is_complete(status, 0) && get_hresult(status, 0) == S_OK,
+              "a BCPack page-array destination completes with S_OK");
+        std::vector<std::uint8_t> zeros_back(kSpan, 0xaa);
+        check(rt::xmem::read_physical_pages(pages, 2, kOffset, zeros_back.data(), kSpan) &&
+              zeros_back == std::vector<std::uint8_t>(kSpan, 0),
+              "a BCPack page-array destination is zero-filled across both pages");
+        std::uint64_t bad_pages[2] = {0xdead0000ull, 0};
+        Request bpad{};
+        bpad.options = kSourceMemory | (7ull << 1) | kDestinationPages;
+        bpad.destination = reinterpret_cast<std::uint64_t>(bad_pages);
+        bpad.destination_size = 16;
+        enqueue_request(queue, &bpad);
+        enqueue_status(queue, status, 0);
+        submit(queue);
+        check(is_complete(status, 0) && get_hresult(status, 0) == E_INVALIDARG,
+              "a BCPack page-array destination with an unknown page fails E_INVALIDARG");
         check(free_pages(2, pages) == TRUE, "the physical pages are freed");
     }
 
