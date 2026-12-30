@@ -97,7 +97,7 @@ ID3D12Device* device_proxy_real_device(const void* device);
 // `layout` is the title's third argument, a D3D12_BARRIER_LAYOUT (0xFFFFFFFF = UNDEFINED), measured on a retail
 // boot: 0x6 SHADER_RESOURCE, 0x3 UNORDERED_ACCESS, as PC CreatePlacedResource2 takes it. `xbox_layout` is the
 // description's layout word before the proxy replaced it for the PC device (0x100 linear, 0x102, 0x0); the Vulkan
-// layer uses it to read a placed texture's pages (docs/retail_boot_chain.md, section 3.17).
+// layer uses it to read a placed texture's pages (docs/retail_boot_chain.md, section 3.4).
 using PlacedAtVaHandler = HRESULT (*)(ID3D12Device* real, void* va, const D3D12_RESOURCE_DESC& desc,
                                       std::uint32_t layout, REFIID riid, void** out, std::uint32_t xbox_layout);
 void set_placed_at_va_handler(PlacedAtVaHandler handler);
