@@ -4,7 +4,8 @@
 // bit-field instructions (INSERTQ/EXTRQ; the executable has 19 INSERTQ sites and the setup-flow pages reach them);
 // an Intel host without them raises EXCEPTION_ILLEGAL_INSTRUCTION inside mapped game code
 // (docs/retail_boot_intel_host.md). The runtime installs a vectored handler that recognises these instructions.
-// CLWB and MONITORX/MWAITX only affect cache/monitor state and are stepped over; CLZERO zeroes its line, and the
+// CLWB and MONITORX/MWAITX only affect cache/monitor state and are stepped over; the canonical CLWB flush loop
+// covers its range in one trap instead of one exception per 64-byte line. CLZERO zeroes its line, and the
 // canonical CLZERO zeroing loop is completed in one trap instead of one exception per line
 // (docs/retail_boot_chain.md section 3.11). INSERTQ and EXTRQ operate on the low 64 bits of XMM registers and are
 // emulated bit for bit.
@@ -44,6 +45,21 @@ bool decode_sse4a(const std::uint8_t* code, std::size_t available, Sse4aInstruct
 // writes it. Pure and testable.
 void emulate_sse4a(const Sse4aInstruction& instruction, std::uint64_t& destination_low,
                    std::uint64_t& destination_high, std::uint64_t source_low, std::uint64_t source_high);
+
+// A CLWB cache-line flush loop: `clwb (base); add base, 0x40; cmp base, <gpr>; jbe|jb <clwb>` (13 or 14 bytes
+// with a REX prefix on the clwb). CLWB only affects cache state, so the whole loop can be skipped in one trap.
+struct ClwbLoop {
+    std::uint8_t base = 0;     // GPR holding the address cursor
+    std::uint8_t limit = 0;    // GPR the cursor is compared against
+    bool inclusive = true;     // jbe (true) or jb (false)
+    std::size_t size = 0;      // loop bytes including the back branch
+};
+
+// Decode a CLWB flush loop at `code` (the branch must land on the clwb). Pure and testable without raising.
+bool decode_clwb_loop(const std::uint8_t* code, std::size_t available, ClwbLoop& out);
+
+// The cursor value the loop leaves in its base register after flushing the lines it covers.
+std::uint64_t clwb_loop_end(std::uint64_t base, std::uint64_t limit, bool inclusive);
 
 // Install the once-per-process vectored exception handler. Returns false when it could not be added.
 bool install_emulation();

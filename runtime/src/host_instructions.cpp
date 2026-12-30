@@ -116,6 +116,59 @@ void emulate_sse4a(const Sse4aInstruction& instruction, std::uint64_t& destinati
     destination_high = 0;  // the upper quadword is undefined; Zen 5 writes zero
 }
 
+bool decode_clwb_loop(const std::uint8_t* code, std::size_t available, ClwbLoop& out) {
+    out = {};
+    if (!code || available < 13) return false;
+    if (code[0] != 0x66) return false;
+    std::size_t at = 1;
+    std::uint8_t rex = 0;
+    if ((code[at] & 0xF0) == 0x40) rex = code[at++];
+    if (at + 3 > available || code[at] != 0x0F || code[at + 1] != 0xAE) return false;
+    const std::uint8_t modrm = code[at + 2];
+    at += 3;
+    if ((modrm >> 6) != 0 || ((modrm >> 3) & 7) != 6) return false;  // clwb [base], no displacement
+    if ((modrm & 7u) == 4) return false;                             // SIB: not this loop
+    const unsigned base = (modrm & 7u) | ((rex & 0x01) ? 8u : 0u);
+    if (at + 9 > available) return false;
+    // add base, 0x40
+    const std::uint8_t add_rex = code[at];
+    if ((add_rex & 0xF8) != 0x48 || (add_rex & 1u) != (base >> 3)) return false;
+    if (code[at + 1] != 0x83 || (code[at + 2] & 0xF8) != 0xC0 || (code[at + 2] & 7u) != (base & 7u) ||
+        code[at + 3] != 0x40)
+        return false;
+    at += 4;
+    // cmp base, <limit gpr>
+    const std::uint8_t cmp_rex = code[at];
+    if ((cmp_rex & 0xF8) != 0x48 || (cmp_rex & 1u) != (base >> 3)) return false;
+    if (code[at + 1] != 0x39) return false;
+    const std::uint8_t cmp_modrm = code[at + 2];
+    if ((cmp_modrm >> 6) != 3 || (cmp_modrm & 7u) != (base & 7u)) return false;
+    const unsigned limit = (((cmp_rex >> 2) & 1u) << 3) | ((cmp_modrm >> 3) & 7u);
+    at += 3;
+    // jbe/jb back to the clwb
+    const std::uint8_t jcc = code[at];
+    if (jcc != 0x76 && jcc != 0x72) return false;
+    const std::int8_t rel = static_cast<std::int8_t>(code[at + 1]);
+    if (static_cast<std::ptrdiff_t>(at) + 2 + rel != 0) return false;
+    at += 2;
+    out.base = static_cast<std::uint8_t>(base);
+    out.limit = static_cast<std::uint8_t>(limit);
+    out.inclusive = jcc == 0x76;
+    out.size = at;
+    return true;
+}
+
+std::uint64_t clwb_loop_end(std::uint64_t base, std::uint64_t limit, bool inclusive) {
+    // The body runs once before the test (do-while); then the cursor advances by 0x40 per line until the
+    // comparison fails.
+    std::uint64_t iterations = 1;
+    if (inclusive ? (base <= limit) : (base < limit)) {
+        const std::uint64_t span = inclusive ? (limit - base) : (limit - 1 - base);
+        iterations = span / 0x40 + 1;
+    }
+    return base + iterations * 0x40;
+}
+
 std::size_t emulate_length(const std::uint8_t* code, std::size_t available, const char** name) {
     if (!code || available < 3) return 0;
     Sse4aInstruction sse4a;
@@ -234,6 +287,29 @@ bool emulate_clzero_loop(CONTEXT& ctx, const std::uint8_t* p) {
     return true;
 }
 
+// The title's CLWB flush loops are `clwb (base); add base, 0x40; cmp base, <gpr>; jbe|jb <clwb>`: five of them in
+// the movie player's plane flush (FUN_14532f140), which runs from the state-13 intro tick, and one early in boot.
+// On a host without CLWB every 64-byte line traps: a 4K movie plane is ~130k exceptions per tick and the intro tick
+// spends seconds per frame here. CLWB only affects cache state, so recognize the loop and leave the base register
+// where the loop would, in one trap. `code` is the page-guarded copy of the instruction bytes at `rip`.
+bool apply_clwb_loop(CONTEXT& ctx, const std::uint8_t* rip, const std::uint8_t* code, std::size_t available) {
+    ClwbLoop loop;
+    if (!decode_clwb_loop(code, available, loop)) return false;
+    const std::uint64_t limit = context_gpr(ctx, loop.limit);
+    if (limit > ~std::uint64_t{0} - 0x40) return false;  // not a real range
+    const std::uint64_t from = context_gpr(ctx, loop.base);
+    const std::uint64_t to = clwb_loop_end(from, limit, loop.inclusive);
+    context_gpr(ctx, loop.base) = to;
+    ctx.Rip = reinterpret_cast<DWORD64>(rip + loop.size);
+    static std::atomic<unsigned> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        std::fprintf(stderr, "[rt] cpu: CLWB flush loop at rip=%p cursor 0x%llx -> 0x%llx (limit 0x%llx)\n",
+                     static_cast<const void*>(rip), static_cast<unsigned long long>(from),
+                     static_cast<unsigned long long>(to), static_cast<unsigned long long>(limit));
+    }
+    return true;
+}
+
 // Copies up to `want` bytes from `p` into `out` and returns the count readable without faulting: an instruction
 // in the last bytes of a page can straddle into an unmapped page, and the handler must not fault itself.
 std::size_t copy_readable(const std::uint8_t* p, std::size_t want, std::uint8_t* out) {
@@ -290,6 +366,10 @@ LONG CALLBACK illegal_instruction_handler(PEXCEPTION_POINTERS info) {
             zero_clzero_line(ctx->Rax);
             ctx->Rip += static_cast<DWORD64>(len);
         }
+    } else if (name && std::strcmp(name, "CLWB") == 0) {
+        // A lone CLWB is a no-op hint; inside the canonical flush loop, complete the whole range in one trap.
+        if (apply_clwb_loop(*ctx, rip, code, available)) return EXCEPTION_CONTINUE_EXECUTION;
+        ctx->Rip += static_cast<DWORD64>(len);
     } else {
         ctx->Rip += static_cast<DWORD64>(len);
     }

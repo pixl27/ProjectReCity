@@ -130,6 +130,43 @@ int main() {
                   instruction.destination == 0 && instruction.source == 9,
               "REX.B extends INSERTQ's register-form source to xmm9");
     }
+    using rt::host_instructions::ClwbLoop;
+    using rt::host_instructions::clwb_loop_end;
+    using rt::host_instructions::decode_clwb_loop;
+    {
+        // clwb (%rax); add rax, 0x40; cmp rax, rcx; jbe back (FUN_14532f140 plane flush, 13 bytes).
+        const unsigned char clwb_loop[] = {0x66, 0x0F, 0xAE, 0x30, 0x48, 0x83, 0xC0,
+                                           0x40, 0x48, 0x39, 0xC8, 0x76, 0xF3};
+        ClwbLoop loop;
+        check(decode_clwb_loop(clwb_loop, sizeof(clwb_loop), loop) && loop.base == 0 && loop.limit == 1 &&
+                  loop.inclusive && loop.size == 13,
+              "clwb (%rax) add rax,0x40 cmp rax,rcx jbe loop decodes: base rax, limit rcx, 13 bytes");
+        check(clwb_loop_end(0, 0x100, true) == 0x140, "CLWB loop (jbe) leaves the cursor at limit+0x40");
+        check(clwb_loop_end(0x200, 0x100, true) == 0x240,
+              "CLWB loop (jbe) runs once when the cursor starts past the limit");
+    }
+    {
+        // REX.B form: clwb (%r9); add r9, 0x40; cmp r9, rax; jbe back (0x144ECC84A, 14 bytes).
+        const unsigned char clwb_loop_r9[] = {0x66, 0x41, 0x0F, 0xAE, 0x31, 0x49, 0x83,
+                                              0xC1, 0x40, 0x49, 0x39, 0xC1, 0x76, 0xF2};
+        ClwbLoop loop;
+        check(decode_clwb_loop(clwb_loop_r9, sizeof(clwb_loop_r9), loop) && loop.base == 9 && loop.limit == 0 &&
+                  loop.inclusive && loop.size == 14,
+              "clwb (%r9) add r9,0x40 cmp r9,rax jbe loop decodes: base r9, limit rax, 14 bytes");
+        // jb (exclusive) form of the same body: base 0, limit 0x100 -> stops at 0x100.
+        const unsigned char clwb_loop_jb[] = {0x66, 0x0F, 0xAE, 0x30, 0x48, 0x83, 0xC0,
+                                              0x40, 0x48, 0x39, 0xC8, 0x72, 0xF3};
+        ClwbLoop jb;
+        check(decode_clwb_loop(clwb_loop_jb, sizeof(clwb_loop_jb), jb) && !jb.inclusive && jb.size == 13,
+              "clwb loop with jb decodes as exclusive");
+        check(clwb_loop_end(0, 0x100, false) == 0x100, "CLWB loop (jb) stops at the limit");
+        // Negative shapes: a clwb with a displacement, and a branch that does not land on the clwb.
+        const unsigned char lone_clwb[] = {0x66, 0x0F, 0xAE, 0x35, 1, 2, 3, 4};
+        check(!decode_clwb_loop(lone_clwb, sizeof(lone_clwb), loop), "clwb with disp32 is not the flush loop");
+        const unsigned char wrong_target[] = {0x66, 0x0F, 0xAE, 0x30, 0x48, 0x83, 0xC0,
+                                              0x40, 0x48, 0x39, 0xC8, 0x76, 0xF2};
+        check(!decode_clwb_loop(wrong_target, sizeof(wrong_target), loop), "jcc not landing on the clwb is rejected");
+    }
 #if defined(_WIN32)
     {
         // Run the real instruction on this CPU: an Intel host raises #UD and the vectored handler installed by
@@ -197,6 +234,26 @@ int main() {
                 check(zeroed && buf[0x80] == 0xAA && buf[0x81] == 0xAA,
                       "executed CLZERO loop zeroes its 128-byte range and leaves the rest alone");
                 VirtualFree(buf, 0, MEM_RELEASE);
+            }
+
+            // mov rax, rcx; clwb (rax); add rax, 0x40; cmp rax, rdx; jbe -13; ret -- the canonical CLWB flush loop
+            // completes in one trap on an Intel host and runs natively on an AMD one; either way the cursor ends
+            // where clwb_loop_end says.
+            auto* flush = static_cast<unsigned char*>(
+                VirtualAlloc(nullptr, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            check(flush != nullptr, "VirtualAlloc for the CLWB loop test");
+            if (flush) {
+                static const unsigned char clwb_program[] = {0x48, 0x89, 0xC8, 0x66, 0x0F, 0xAE, 0x30, 0x48, 0x83,
+                                                             0xC0, 0x40, 0x48, 0x39, 0xD0, 0x76, 0xF3, 0xC3};
+                std::memcpy(code, clwb_program, sizeof(clwb_program));
+                FlushInstructionCache(GetCurrentProcess(), code, sizeof(clwb_program));
+                using LoopFn = unsigned long long (*)(unsigned long long, unsigned long long);
+                const unsigned long long base = reinterpret_cast<unsigned long long>(flush);
+                const unsigned long long end = base + 0x100;
+                const unsigned long long got = reinterpret_cast<LoopFn>(code)(base, end);
+                check(got == clwb_loop_end(base, end, true),
+                      "executed CLWB flush loop leaves the cursor at clwb_loop_end");
+                VirtualFree(flush, 0, MEM_RELEASE);
             }
             VirtualFree(code, 0, MEM_RELEASE);
         }
