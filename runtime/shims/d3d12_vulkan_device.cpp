@@ -45,6 +45,7 @@
 #include <bit>
 #include <cctype>
 #include <climits>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -1779,15 +1780,18 @@ private:
 // The placed linear textures on the title's pages (Xbox device slot 133, layout 0x100): the title uploads into
 // those pages through xg_xs texture computer slot 8, before or after it places the resource (both orders seen),
 // so the VkImage's copy is refreshed on each write. The registry is process-wide (the hook has no device
-// argument); the mutex also keeps the Resource alive during a refresh, since its destructor unregisters under the
-// same lock.
+// argument). The lock is not held across the refresh: the hook claims the matching entry (`refreshing`) and the
+// destructor's unregister, which runs before the resource's fields go away, waits for the claim to end.
 class Resource;
 struct HostTexturePages {
     const std::uint8_t* base = nullptr;
     std::uint64_t bytes = 0;
     Resource* resource = nullptr;
+    bool refreshing = false;  // the slot 8 hook claimed the entry and is refreshing its image with the lock released
+    bool removing = false;    // the resource is being destroyed; the hook skips the entry and the destructor waits
 };
 std::mutex g_host_texture_mutex;
+std::condition_variable g_host_texture_done;
 std::vector<HostTexturePages> g_host_texture_pages;
 
 void register_host_texture(Resource* resource, const std::uint8_t* base, std::uint64_t bytes);
@@ -2893,29 +2897,66 @@ void register_host_texture(Resource* resource, const std::uint8_t* base, std::ui
     g_host_texture_pages.push_back({base, bytes, resource});
 }
 
+// The resource destructor runs before its fields go away; when the hook is refreshing its image it waits for that
+// refresh to finish (and marks the entry so the hook skips it once the refresh ends).
 void unregister_host_texture(Resource* resource) {
-    const std::lock_guard lock(g_host_texture_mutex);
-    g_host_texture_pages.erase(
-        std::remove_if(g_host_texture_pages.begin(), g_host_texture_pages.end(),
-                       [&](const HostTexturePages& entry) { return entry.resource == resource; }),
-        g_host_texture_pages.end());
+    std::unique_lock lock(g_host_texture_mutex);
+    for (;;) {
+        const auto it = std::find_if(g_host_texture_pages.begin(), g_host_texture_pages.end(),
+                                     [&](const HostTexturePages& entry) { return entry.resource == resource; });
+        if (it == g_host_texture_pages.end()) return;
+        if (!it->refreshing) {
+            g_host_texture_pages.erase(it);
+            return;
+        }
+        it->removing = true;
+        g_host_texture_done.wait(lock);
+    }
 }
 
 // xg_xs texture computer slot 8 copied `size` bytes into the title's pages at destination + offset. A placed linear
-// texture whose pages contain that range gets its VkImage refreshed. The lock is held across the refresh so the
-// Resource cannot be destroyed meanwhile (its destructor unregisters under the same lock).
+// texture whose pages contain that range gets its VkImage refreshed. The registry lock is only held to find and
+// claim the entry: the refresh (a staged GPU copy) runs without it, with the claimed entry keeping the resource
+// alive; the destructor's unregister waits for the claim before erasing the entry.
 void title_texture_pages_written(const void* destination, std::uint64_t offset, std::uint32_t size) {
     if (!destination || !size) return;
     const auto start = reinterpret_cast<std::uintptr_t>(destination) + offset;
     const auto end = start + size;
-    const std::lock_guard lock(g_host_texture_mutex);
-    for (const HostTexturePages& entry : g_host_texture_pages) {
-        const auto base = reinterpret_cast<std::uintptr_t>(entry.base);
-        if (start < base || start >= base + entry.bytes) continue;
-        log_once("xg_xs texture computer slot 8 wrote into a placed linear texture's pages; its image is copied again",
-                 0);
-        entry.resource->refresh_host_pages(start - base, end > base ? end - base : entry.bytes);
-        return;
+    Resource* resource = nullptr;
+    std::uint64_t begin = 0, finish = 0;
+    {
+        std::unique_lock lock(g_host_texture_mutex);
+        HostTexturePages* hit = nullptr;
+        for (;;) {
+            for (HostTexturePages& entry : g_host_texture_pages) {
+                if (entry.removing) continue;
+                const auto base = reinterpret_cast<std::uintptr_t>(entry.base);
+                if (start < base || start >= base + entry.bytes) continue;
+                hit = &entry;
+                break;
+            }
+            if (!hit) return;
+            if (!hit->refreshing) break;
+            g_host_texture_done.wait(lock);  // another slot 8 write is refreshing it: wait, then look again
+            hit = nullptr;
+        }
+        const auto base = reinterpret_cast<std::uintptr_t>(hit->base);
+        hit->refreshing = true;
+        resource = hit->resource;
+        begin = start - base;
+        finish = end > base ? end - base : hit->bytes;
+    }
+    log_once("xg_xs texture computer slot 8 wrote into a placed linear texture's pages; its image is copied again", 0);
+    resource->refresh_host_pages(begin, finish);
+    {
+        const std::lock_guard lock(g_host_texture_mutex);
+        for (HostTexturePages& entry : g_host_texture_pages) {
+            if (entry.resource == resource) {
+                entry.refreshing = false;
+                break;
+            }
+        }
+        g_host_texture_done.notify_all();
     }
 }
 
