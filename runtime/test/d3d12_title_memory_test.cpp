@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <windows.h>
 
@@ -84,10 +85,12 @@ int main() {
     // A VA in the arena range is not title memory; an unbacked one comes back unchanged.
     EXPECT(rt::d3d12::root_descriptor_shader_va(device.p, 0x1000) == 0x1000);
 
-    // A reserved page is not importable: the VA comes back unchanged.
+    // A reserved page is not importable: the VA comes back unchanged, and the refused range is cached (a second
+    // call gives the same answer without walking the pages again).
     void* reserved = VirtualAlloc(nullptr, kPage, MEM_RESERVE, PAGE_READWRITE);
     EXPECT(reserved != nullptr);
     const auto reserved_va = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(reserved));
+    EXPECT(rt::d3d12::root_descriptor_shader_va(device.p, reserved_va) == reserved_va);
     EXPECT(rt::d3d12::root_descriptor_shader_va(device.p, reserved_va) == reserved_va);
     VirtualFree(reserved, 0, MEM_RELEASE);
 
@@ -100,6 +103,30 @@ int main() {
         EXPECT(SUCCEEDED(rt::d3d12::create_vulkan_device(no_host, IID_PPV_ARGS(&plain.p))));
         EXPECT(rt::d3d12::root_descriptor_shader_va(plain.p, va) == va);
         EXPECT(rt::d3d12::root_descriptor_shader_va(plain.p, va2) == va2);
+    }
+
+    // Refused host-page imports are cached negatively. A committed page beyond the device's range cap is refused
+    // without importing, and a cap value that is not a positive number falls back to the default.
+    {
+        void* third = VirtualAlloc(nullptr, kPage, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        EXPECT(third != nullptr);
+        std::memset(third, 0x33, kPage);
+        const auto va3 = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(third));
+        _putenv_s("RECITY_TITLE_MEMORY_MAX_RANGES", "2");
+        Ref<ID3D12Device> capped;
+        EXPECT(SUCCEEDED(rt::d3d12::create_vulkan_device(info, IID_PPV_ARGS(&capped.p))));
+        const std::uint64_t capped_base = rt::d3d12::root_descriptor_shader_va(capped.p, va);
+        EXPECT(capped_base != 0 && capped_base != va);
+        EXPECT(rt::d3d12::root_descriptor_shader_va(capped.p, va2) != va2);  // second import fills the cap
+        EXPECT(rt::d3d12::root_descriptor_shader_va(capped.p, va3) == va3);  // third is refused by the cap
+        EXPECT(rt::d3d12::root_descriptor_shader_va(capped.p, va3) == va3);  // and the refusal is cached
+        EXPECT(rt::d3d12::root_descriptor_shader_va(capped.p, va) == capped_base);
+        _putenv_s("RECITY_TITLE_MEMORY_MAX_RANGES", "bogus");
+        Ref<ID3D12Device> defaulted;
+        EXPECT(SUCCEEDED(rt::d3d12::create_vulkan_device(info, IID_PPV_ARGS(&defaulted.p))));
+        EXPECT(rt::d3d12::root_descriptor_shader_va(defaulted.p, va3) != va3);  // default cap imports it
+        _putenv_s("RECITY_TITLE_MEMORY_MAX_RANGES", "");
+        VirtualFree(third, 0, MEM_RELEASE);
     }
 
     // Buffers created by the device report their own arena VA (the registered-buffer path of the helper).
