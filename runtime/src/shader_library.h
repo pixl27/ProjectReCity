@@ -216,7 +216,7 @@ inline int decode(BitReader& in, const Huffman& h) {
 }
 
 inline bool inflate_codes(BitReader& in, std::vector<std::uint8_t>& out, const Huffman& lengths,
-                          const Huffman& distances, std::size_t limit) {
+                          const Huffman& distances, std::size_t limit, bool allow_partial = false) {
     static constexpr std::int16_t length_base[29] = {3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
                                                      31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
     static constexpr std::int16_t length_extra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
@@ -230,7 +230,10 @@ inline bool inflate_codes(BitReader& in, std::vector<std::uint8_t>& out, const H
         int symbol = decode(in, lengths);
         if (symbol < 0 || in.failed()) return false;
         if (symbol < 256) {
-            if (out.size() >= limit) return false;
+            if (out.size() >= limit) {
+                if (allow_partial) return true;
+                return false;
+            }
             out.push_back(std::uint8_t(symbol));
             continue;
         }
@@ -241,7 +244,14 @@ inline bool inflate_codes(BitReader& in, std::vector<std::uint8_t>& out, const H
         const int d = decode(in, distances);
         if (d < 0 || d >= 30) return false;
         const std::size_t distance = std::size_t(distance_base[d]) + in.bits(distance_extra[d]);
-        if (in.failed() || distance > out.size() || out.size() + length > limit) return false;
+        if (in.failed() || distance > out.size()) return false;
+        if (out.size() + length > limit) {
+            if (!allow_partial) return false;
+            const std::size_t keep = limit - out.size();
+            const std::size_t from = out.size() - distance;
+            for (std::size_t i = 0; i < keep; ++i) out.push_back(out[from + i]);
+            return true;
+        }
         const std::size_t from = out.size() - distance;
         for (std::size_t i = 0; i < length; ++i) out.push_back(out[from + i]);
     }
@@ -250,9 +260,11 @@ inline bool inflate_codes(BitReader& in, std::vector<std::uint8_t>& out, const H
 } // namespace detail
 
 // Inflates a zlib stream (RFC 1950: header, deflate data, Adler-32). Returns false for a malformed stream, a
-// preset dictionary, a checksum mismatch, or output beyond `limit` bytes.
+// preset dictionary, a checksum mismatch, or output beyond `limit` bytes. With allow_partial, output stops cleanly
+// once `limit` bytes are decoded (a request for the first bytes of a larger stream; the Adler-32 is not checked
+// then), as DirectStorage's partial zlib reads need.
 inline bool zlib_inflate(std::span<const std::uint8_t> in, std::vector<std::uint8_t>& out,
-                         std::size_t limit = std::size_t(1) << 30) {
+                         std::size_t limit = std::size_t(1) << 30, bool allow_partial = false) {
     out.clear();
     if (in.size() < 6) return false;
     const unsigned cmf = in[0], flg = in[1];
@@ -268,7 +280,17 @@ inline bool zlib_inflate(std::span<const std::uint8_t> in, std::vector<std::uint
             for (auto& x : b)
                 if (!reader.byte(x)) return false;
             const unsigned length = b[0] | (b[1] << 8), complement = b[2] | (b[3] << 8);
-            if (length != (~complement & 0xffff) || out.size() + length > limit) return false;
+            if (length != (~complement & 0xffff)) return false;
+            if (out.size() + length > limit) {
+                if (!allow_partial) return false;
+                const unsigned keep = static_cast<unsigned>(limit - out.size());
+                for (unsigned i = 0; i < keep; ++i) {
+                    std::uint8_t x;
+                    if (!reader.byte(x)) return false;
+                    out.push_back(x);
+                }
+                return true;
+            }
             for (unsigned i = 0; i < length; ++i) {
                 std::uint8_t x;
                 if (!reader.byte(x)) return false;
@@ -287,7 +309,8 @@ inline bool zlib_inflate(std::span<const std::uint8_t> in, std::vector<std::uint
                 detail::build_huffman(t.second, lengths, 30);
                 return t;
             }();
-            if (!detail::inflate_codes(reader, out, tables.first, tables.second, limit)) return false;
+            if (!detail::inflate_codes(reader, out, tables.first, tables.second, limit, allow_partial)) return false;
+            if (allow_partial && out.size() >= limit) return true;
         } else if (type == 2) {  // dynamic Huffman
             const int literal_count = int(reader.bits(5)) + 257, distance_count = int(reader.bits(5)) + 1;
             const int code_count = int(reader.bits(4)) + 4;
@@ -323,7 +346,8 @@ inline bool zlib_inflate(std::span<const std::uint8_t> in, std::vector<std::uint
             if (!detail::build_huffman(literal, lengths, literal_count) ||
                 !detail::build_huffman(distance, lengths + literal_count, distance_count))
                 return false;
-            if (!detail::inflate_codes(reader, out, literal, distance, limit)) return false;
+            if (!detail::inflate_codes(reader, out, literal, distance, limit, allow_partial)) return false;
+            if (allow_partial && out.size() >= limit) return true;
         } else {
             return false;
         }

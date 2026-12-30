@@ -347,14 +347,6 @@ HRESULT execute_request(const ConsoleRequest& req) {
         log_request_failure("reserved options bits set", req, kInvalidArg);
         return kInvalidArg;
     }
-    if ((req.options & kBcpackMask) != 0) {
-        static std::atomic<bool> once{false};
-        if (!once.exchange(true)) {
-            std::fprintf(stderr, "[rt] dstorage: BCPack decompression is not implemented yet (request left unwritten)\n");
-        }
-        log_request_failure("BCPack not implemented", req, kNotImpl);
-        return kNotImpl;
-    }
     if ((req.options & kSwizzleMask) != 0) {
         static std::atomic<bool> once{false};
         if (!once.exchange(true)) {
@@ -362,6 +354,25 @@ HRESULT execute_request(const ConsoleRequest& req) {
         }
         log_request_failure("swizzle not implemented", req, kNotImpl);
         return kNotImpl;
+    }
+    if ((req.options & kBcpackMask) != 0) {
+        // BCPack (BCn block streams) has no decoder in the runtime yet. Return valid black blocks (a zeroed
+        // destination) and complete the request with S_OK: the title's streaming layer otherwise leaves the
+        // resource failed and stops loading the next first-time-setup screen (observed right after the account
+        // picker's AccountSelected event at boot state 13).
+        static std::atomic<bool> once{false};
+        if (!once.exchange(true)) {
+            std::fprintf(stderr,
+                         "[rt] dstorage: BCPack decompression is not implemented yet; filling the destination with "
+                         "zeros (black blocks) so the title keeps loading\n");
+        }
+        std::vector<std::uint8_t> zeros(req.destination_size, 0);
+        const HRESULT zhr = write_destination(req, zeros.data(), req.destination_size);
+        if (FAILED(zhr)) {
+            log_request_failure("BCPack zero fill could not write the destination", req, zhr);
+            return zhr;
+        }
+        return S_OK;
     }
 
     const bool zlib = (req.options & kOptionZlib) != 0;
@@ -386,8 +397,10 @@ HRESULT execute_request(const ConsoleRequest& req) {
             return kInvalidArg;
         }
         std::vector<std::uint8_t> unpacked;
+        // A request may ask for fewer bytes than the stream inflates to (the title reads a 64 KiB chunk in
+        // smaller pieces): stop cleanly at DestinationSize instead of failing.
         if (!recity::zlib_inflate(std::span<const std::uint8_t>(source_data, source_size), unpacked,
-                                  req.destination_size)) {
+                                  req.destination_size, true)) {
             log_request_failure("zlib inflate failed", req, kFail);
             return kFail;
         }
