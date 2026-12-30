@@ -231,6 +231,8 @@ void test_classification() {
     check(cls("gameinput.dll", "GameInputCreate") == ReturnClass::HResult, "GameInputCreate is hresult");
     check(cls("dstorage_xs.dll", "DStorageGetFactory") == ReturnClass::HResult,
           "the console dstorage name is hresult");
+    check(cls("XCRDAPI.dll", "DStorageGetFactory") == ReturnClass::HResult,
+          "XCRDAPI.dll!DStorageGetFactory is hresult");
     check(cls("xg_xs.dll", "XGCreateTexture2DComputer") == ReturnClass::Other, "unmeasured xg_xs import is other");
     check(cls("acphal.dll", "AcpHalCreate") == ReturnClass::HResult, "AcpHalCreate is hresult");
     check(cls("acphal.dll", "ApuFree") == ReturnClass::Other, "ApuFree returns void");
@@ -477,6 +479,19 @@ void test_stop(const fs::path& dir) {
     }
 }
 
+void test_xcrdapi_stub() {
+    void* fn = rt::shims::find("xcrdapi.dll", "DStorageGetFactory");
+    check(fn != nullptr, "xcrdapi.dll!DStorageGetFactory is registered in SHIM_TABLE");
+    if (!fn) return;
+    using DStorageGetFactoryFn = HRESULT(WINAPI*)(const void*, void**);
+    auto call = reinterpret_cast<DStorageGetFactoryFn>(fn);
+    void* out = reinterpret_cast<void*>(0x5A5A5A5A5A5A5A5Aull);
+    const HRESULT hr = call(nullptr, &out);
+    check(hr == E_NOTIMPL, "xcrdapi.dll!DStorageGetFactory returns E_NOTIMPL");
+    check(out == nullptr, "xcrdapi.dll!DStorageGetFactory clears ppv on failure");
+    check(call(nullptr, nullptr) == E_NOTIMPL, "xcrdapi.dll!DStorageGetFactory handles null ppv");
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -486,6 +501,7 @@ int wmain(int argc, wchar_t** argv) {
 
         const fs::path dir = test_dir();
         test_classification();
+        test_xcrdapi_stub();
         test_in_process(dir);
         test_abi(dir);
         test_env_and_default(dir);

@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/pixl27/ProjectReCity/tools/trace_footprint.schema.json",
+  "title": "trace_footprint.json (schema 1)",
+  "description": "Written by tools/trace_footprint.py from a gta6rt --trace file. Sizes in bytes. No address and no byte of the executable. F = graphic_peak + layer_arena_peak_end; S_req = max(4 GiB, ceil_GiB(1.25 * F), fixed_max_end_gib GiB). The script checks both equalities; JSON Schema cannot.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "game_version", "runtime_commit", "trace_sha256", "run",
+               "graphic_peak", "layer_arena_peak_end", "phys_peak", "fixed_max_end_gib",
+               "superseded", "F", "S_req", "complete"],
+  "properties": {
+    "schema": { "const": 1 },
+    "game_version": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+){3}$" },
+    "runtime_commit": { "type": "string", "pattern": "^[0-9a-f]{7,40}$" },
+    "trace_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["duration_s", "presents", "last_kind"],
+      "properties": {
+        "duration_s": { "type": "number", "minimum": 0 },
+        "presents": { "type": "integer", "minimum": 0 },
+        "last_kind": { "type": "string", "minLength": 1 }
+      }
+    },
+    "graphic_peak": { "type": "integer", "minimum": 0 },
+    "layer_arena_peak_end": { "type": "integer", "minimum": 0 },
+    "phys_peak": { "type": "integer", "minimum": 0 },
+    "fixed_max_end_gib": { "type": ["integer", "null"], "minimum": 1 },
+    "superseded": { "type": "integer", "minimum": 0 },
+    "F": { "type": "integer", "minimum": 0 },
+    "S_req": { "type": "integer", "minimum": 4294967296, "multipleOf": 1073741824 },
+    "complete": { "type": "boolean" }
+  },
+  "if": { "properties": { "complete": { "const": true } } },
+  "then": { "properties": { "run": { "properties": { "presents": { "minimum": 600 } } } } }
+}
