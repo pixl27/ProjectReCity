@@ -138,12 +138,10 @@ unsigned compare(ID3D12Device* ours, ID3D12Device* host, const char* host_name, 
                 std::fprintf(stderr, "%s at %llu: GetDesc differs from %s\n", c.name,
                              static_cast<unsigned long long>(offset), host_name);
             }
-            ++compared;
-            if (actual.resource->GetGPUVirtualAddress() != 0) {  // only buffers are addressable
-                ++differ;
-                std::fprintf(stderr, "%s at %llu: a placed texture has a GPU VA\n", c.name,
-                             static_cast<unsigned long long>(offset));
-            }
+            // GetGPUVirtualAddress is not compared against the host: a console title takes a texture's GPU virtual
+            // address as a CPU-writable pointer and zeroes it through memset, so the layer hands out a zeroed host
+            // range for a texture where PC D3D12 answers 0 (d3d12_texture_gpu_va_test). A deliberate console-ABI
+            // difference, not host parity.
         }
     }
     return differ;

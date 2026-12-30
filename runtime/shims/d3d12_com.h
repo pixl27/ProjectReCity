@@ -229,6 +229,11 @@ HRESULT create_console_descriptor_heap(ID3D12Device* device, const D3D12_DESCRIP
                                        D3D12_GPU_VIRTUAL_ADDRESS console_address, std::uint64_t console_size,
                                        REFIID riid, void** out);
 
+// The host range GetGPUVirtualAddress hands out for a texture: the texture's size in bytes (every mip level at
+// 16 bytes a texel), or 0 for a description too large to stand in for (a dimension over 1 Mi, or more than
+// 256 MiB). See Resource::GetGPUVirtualAddress.
+std::uint64_t texture_gpu_va_scratch_bytes(const D3D12_RESOURCE_DESC& desc);
+
 // The VkImage behind a texture created by such a device, or VK_NULL_HANDLE. For tests and the swapchain.
 VkImage vulkan_image(ID3D12Resource* resource);
 // The VkBuffer behind a buffer created by such a device, or VK_NULL_HANDLE. For tests.

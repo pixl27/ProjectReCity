@@ -1815,6 +1815,7 @@ public:
             device_.context->defer_destroy(recity::DeferredDeletionQueue::Kind::image, image_);
         if (buffer_) device_.context->defer_destroy(recity::DeferredDeletionQueue::Kind::buffer, buffer_);
         if (memory_) device_.context->defer_destroy(recity::DeferredDeletionQueue::Kind::device_memory, memory_);
+        if (gpu_va_scratch_) VirtualFree(gpu_va_scratch_, 0, MEM_RELEASE);
     }
 
     recity::ResourceId id() const { return resource_id(this); }
@@ -2309,8 +2310,24 @@ public:
     // runtime).
     // Buffers only, as on D3D12; textures have no GPU VA (images are reached through descriptors). An acceleration
     // structure reports its real device address (instance descriptors and builds hand it to the driver); other
-    // buffers report their console VA into the GPU address arena.
-    D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override { return accel_ ? gpu_va_ : va_; }
+    // buffers report their console VA into the GPU address arena. A console title takes a texture's GPU virtual
+    // address as a CPU-writable pointer (Xbox's unified address space) and zeroes it through memset (found in the
+    // world-loader spans). PC D3D12 answers 0 for a texture; give such a caller a zeroed host range of the
+    // texture's size instead of null.
+    D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override {
+        if (accel_) return gpu_va_;
+        if (va_) return va_;
+        if (image_) {
+            if (!gpu_va_scratch_) {
+                const std::uint64_t bytes = texture_gpu_va_scratch_bytes(desc_);
+                if (bytes)
+                    gpu_va_scratch_ = VirtualAlloc(nullptr, std::size_t(bytes), MEM_COMMIT | MEM_RESERVE,
+                                                   PAGE_READWRITE);
+            }
+            if (gpu_va_scratch_) return reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(gpu_va_scratch_);
+        }
+        return va_;
+    }
 
     //
     // The node masks read back as the one node of a single adapter (0 becomes 1), and the heap flags as the runtime
@@ -2622,6 +2639,7 @@ private:
     recity::ResourceBinding binding_{};  // a texture's, as registered with the context
     bool host_transfer_ = false;          // created with VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT
     D3D12_GPU_VIRTUAL_ADDRESS va_ = 0;
+    void* gpu_va_scratch_ = nullptr;  // host range a texture's GPU virtual address hands out (GetGPUVirtualAddress)
     VkDeviceSize arena_offset_ = 0;
     bool in_arena_ = false;
     // A placed buffer's heap range, held as a D3D12 placed resource holds its heap: the app may release the heap
@@ -8861,6 +8879,24 @@ IUnknown* descriptor_heap_info(ID3D12DescriptorHeap* heap, D3D12_DESCRIPTOR_HEAP
     desc = d->raw_desc();
     gpu_base = d->gpu_base();
     return d->attached_device();
+}
+
+std::uint64_t texture_gpu_va_scratch_bytes(const D3D12_RESOURCE_DESC& desc) {
+    std::uint64_t w = desc.Width, h = desc.Height ? desc.Height : 1;
+    std::uint64_t depth = desc.DepthOrArraySize ? desc.DepthOrArraySize : 1;
+    const std::uint64_t mips = desc.MipLevels ? desc.MipLevels : 1;
+    std::uint64_t bytes = 0;
+    for (std::uint64_t m = 0; m < mips; ++m) {
+        if (w > (std::uint64_t(1) << 20) || h > (std::uint64_t(1) << 20) || depth > (std::uint64_t(1) << 20))
+            return 0;
+        const std::uint64_t slice = w * h * depth * 16;  // a texel is at most 16 bytes
+        if (slice > (std::uint64_t(1) << 28) - bytes) return 0;
+        bytes += slice;
+        w = w > 1 ? w / 2 : 1;
+        h = h > 1 ? h / 2 : 1;
+        depth = depth > 1 ? depth / 2 : 1;
+    }
+    return bytes;
 }
 
 VkImage vulkan_image(ID3D12Resource* resource) {
