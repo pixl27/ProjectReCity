@@ -444,6 +444,76 @@ int check_levels() {
             EXPECT(xs::device_slot_overridden(133));
         }
 
+        // 86: console CreatePipelineState over a pipeline state stream. With the Vulkan layer's handler registered,
+        // the descriptor, IID and out pointer reach it with the real device.
+        {
+            static void* seen_real = nullptr;
+            static const D3D12_PIPELINE_STATE_STREAM_DESC* seen_desc = nullptr;
+            static GUID seen_iid{};
+            static void* seen_out = nullptr;
+            const xs::ConsolePipelineStateHandler handler =
+                [](ID3D12Device* real_device, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, const IID* iid,
+                   void** out) -> HRESULT {
+                seen_real = real_device;
+                seen_desc = desc;
+                seen_iid = *iid;
+                seen_out = out;
+                *out = reinterpret_cast<void*>(0x8600);
+                return S_OK;
+            };
+            xs::set_console_pipeline_state_handler(handler);
+            D3D12_PIPELINE_STATE_STREAM_DESC stream_desc{};
+            stream_desc.SizeInBytes = sizeof(stream_desc);
+            stream_desc.pPipelineStateSubobjectStream = &stream_desc;
+            const GUID pipeline_iid = __uuidof(ID3D12PipelineState);
+            void* pipeline = nullptr;
+            const HRESULT r86 = hr_of(raw(device, 86, word(&stream_desc), word(&pipeline_iid), word(&pipeline)));
+            xs::set_console_pipeline_state_handler(nullptr);
+            EXPECT(r86 == S_OK && pipeline == reinterpret_cast<void*>(0x8600));
+            EXPECT(seen_real == xs::device_proxy_real_device(device) && seen_desc == &stream_desc &&
+                   seen_out == &pipeline);
+            EXPECT(std::memcmp(&seen_iid, &pipeline_iid, sizeof(GUID)) == 0);
+            EXPECT(xs::device_slot_overridden(86));
+        }
+
+        // 86 without a handler: the stream is forwarded to the PC device's CreatePipelineState (slot 47) unchanged;
+        // a device whose PC vtable does not reach slot 47 refuses it, and missing arguments are E_POINTER.
+        {
+            // A level-3 device has 51 PC vtable slots, so slot 47 is reachable for forwarding.
+            Mock* fwd_mock = nullptr;
+            void* fwd_device = make_device(fwd_mock, 3, true);
+            EXPECT(fwd_device);
+            D3D12_PIPELINE_STATE_STREAM_DESC stream_desc{};
+            stream_desc.SizeInBytes = sizeof(stream_desc);
+            stream_desc.pPipelineStateSubobjectStream = &stream_desc;
+            const GUID pipeline_iid = __uuidof(ID3D12PipelineState);
+            const unsigned calls47 = fwd_mock->calls[47];
+            const HRESULT r_null_out = hr_of(raw(fwd_device, 86, word(&stream_desc), word(&pipeline_iid), 0));
+            EXPECT(r_null_out == S_OK && fwd_mock->calls[47] == calls47 + 1);
+            EXPECT(fwd_mock->args[47][0] == word(&stream_desc) && fwd_mock->args[47][1] == word(&pipeline_iid) &&
+                   fwd_mock->args[47][2] == 0);
+            void* pipeline = reinterpret_cast<void*>(0xdead);
+            const HRESULT r_fwd = hr_of(raw(fwd_device, 86, word(&stream_desc), word(&pipeline_iid), word(&pipeline)));
+            EXPECT(r_fwd == S_OK && fwd_mock->calls[47] == calls47 + 2 && fwd_mock->args[47][2] == word(&pipeline));
+            EXPECT(pipeline == nullptr);  // the proxy clears the output before forwarding
+            const unsigned calls_ptr = fwd_mock->calls[47];
+            EXPECT(hr_of(raw(fwd_device, 86, 0, word(&pipeline_iid), word(&pipeline))) == E_POINTER &&
+                   fwd_mock->calls[47] == calls_ptr);
+            EXPECT(hr_of(raw(fwd_device, 86, word(&stream_desc), 0, word(&pipeline))) == E_POINTER &&
+                   fwd_mock->calls[47] == calls_ptr);
+            EXPECT(release(fwd_device) == 0 && fwd_mock->refs == 0);
+
+            // A device proxy whose real vtable has only 47 slots (ID3D12Device1's size) cannot forward slot 47.
+            Mock* short_mock = nullptr;
+            void* short_device = make_device(short_mock, 1, true);
+            EXPECT(short_device);
+            void* refused_out = reinterpret_cast<void*>(0xdead);
+            const HRESULT r_short =
+                hr_of(raw(short_device, 86, word(&stream_desc), word(&pipeline_iid), word(&refused_out)));
+            EXPECT(FAILED(r_short) && short_mock->calls[47] == 0 && refused_out == nullptr);
+            EXPECT(release(short_device) == 0 && short_mock->refs == 0);
+        }
+
         // 133 with a pages hook (set_placed_at_va_pages_hook): a buffer's range [va, va + width) is handed to it
         // before the handler runs; a texture is not; a hook that fails still leaves the call to the handler.
         {

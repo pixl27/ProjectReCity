@@ -58,6 +58,11 @@
 #include <vector>
 
 namespace rt::d3d12 {
+
+// Defined after Device; registered with the Xbox device proxy as its console slot 86 pipeline-state handler.
+HRESULT create_console_pipeline_state_handler(ID3D12Device* device, const D3D12_PIPELINE_STATE_STREAM_DESC* desc,
+                                              const IID* riid, void** out);
+
 namespace {
 
 // Every descriptor slot is this many bytes; an RTV or DSV slot holds a recity::TargetView. The console's own
@@ -3108,7 +3113,8 @@ struct PipelineStream {
     bool has_graphics_stage = false;  // VS, PS, DS, HS, GS, AS or MS
 };
 
-HRESULT parse_pipeline_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, PipelineStream& out) {
+HRESULT parse_pipeline_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, PipelineStream& out,
+                                bool console_subobjects = false) {
     if (!desc.pPipelineStateSubobjectStream || !desc.SizeInBytes) return E_INVALIDARG;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC& g = out.graphics;
     for (auto& target : g.BlendState.RenderTarget) {
@@ -3140,6 +3146,14 @@ HRESULT parse_pipeline_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, Pipe
         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
         if (size - at < sizeof(type)) return E_INVALIDARG;
         std::memcpy(&type, base + at, sizeof(type));
+        // Console (slot 86) streams use the console subobject enum, which numbers the mesh shader 24 and the
+        // amplification shader 25 (the reverse of the PC enum: the title's type-24 subobjects hold DXBC whose FSSM
+        // has API stage 6 = MS, beside a PS and no VS; 592 calls in one boot). Swap them for the PC walk below.
+        if (console_subobjects) {
+            if (static_cast<unsigned>(type) == 24) type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
+            else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS)
+                type = static_cast<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE>(24);
+        }
         // The versioned depth-stencil and rasterizer subobjects describe the same state as their base type, so the
         // stream contract counts any two of one family as duplicates; the payload below still follows `type`.
         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE family = type;
@@ -5019,6 +5033,9 @@ public:
         // standalone device gta6rt --run uses both come through here (found in review: registering only in
         // create_vulkan_device left the retail path without it).
         rt::d3d12_xs::set_placed_at_va_handler(&create_buffer_at_host_address);
+        // Console device slot 86 streams number the mesh shader 24 and the amplification shader 25; parse them with
+        // that enum (create_console_pipeline_state_handler), like slot 133 above, whichever entry made the device.
+        rt::d3d12_xs::set_console_pipeline_state_handler(&create_console_pipeline_state_handler);
         if (console_descriptor_heaps_enabled())
             rt::d3d12_xs::set_console_descriptor_heap_handler(&create_console_descriptor_heap);
         state_.info = info;
@@ -6170,12 +6187,24 @@ public:
     // graphics PSO CreateGraphicsPipelineState makes (parse_pipeline_stream).
     HRESULT STDMETHODCALLTYPE CreatePipelineState(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid,
                                                   void** out) override {
+        return create_pipeline_state(desc, riid, out, false);
+    }
+
+    // The Xbox proxy's console slot 86 path: the stream's subobject enum numbers the mesh shader 24 and the
+    // amplification shader 25 (parse_pipeline_stream).
+    HRESULT create_console_pipeline_state(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** out) {
+        return create_pipeline_state(desc, riid, out, true);
+    }
+
+    HRESULT create_pipeline_state(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** out,
+                                  bool console_subobjects) {
         constexpr const char* method = "ID3D12Device2::CreatePipelineState";
         if (!out) return d3d12_trace::result(method, E_POINTER);
         *out = nullptr;
         if (!desc) return d3d12_trace::result(method, E_INVALIDARG);
         PipelineStream stream;
-        if (const HRESULT hr = parse_pipeline_stream(*desc, stream); FAILED(hr)) return d3d12_trace::result(method, hr);
+        if (const HRESULT hr = parse_pipeline_stream(*desc, stream, console_subobjects); FAILED(hr))
+            return d3d12_trace::result(method, hr);
         auto* pipeline = new PipelineState(state_);
         pipeline->attach_device(identity());
         const HRESULT hr = stream.has_cs ? pipeline->create_compute(stream.compute)
@@ -9151,6 +9180,15 @@ bool device_has_swapchain_colorspace(ID3D12Device* device) {
     ID3D12Device* real = rt::d3d12_xs::device_proxy_real_device(device);
     Device* d = Device::from<Device>(real ? real : device);
     return d && d->state().info.swapchain_colorspace;
+}
+
+HRESULT create_console_pipeline_state_handler(ID3D12Device* device, const D3D12_PIPELINE_STATE_STREAM_DESC* desc,
+                                              const IID* riid, void** out) {
+    if (!riid) return E_POINTER;
+    ID3D12Device* real = rt::d3d12_xs::device_proxy_real_device(device);
+    Device* d = Device::from<Device>(real ? real : device);
+    if (!d) return E_NOINTERFACE;
+    return d->create_console_pipeline_state(desc, *riid, out);
 }
 
 std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, HWND window) {
