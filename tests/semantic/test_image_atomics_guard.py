@@ -75,16 +75,31 @@ def parse_blocks(spv):
 
 def find_guarded_texel_block(spv):
     """Verify every OpImageTexelPointer sits inside a basic block entered via an OpSelectionMerge
-    conditional branch whose condition is an OpLoad %bool %active, and return that block's instructions."""
+    conditional branch guarded by %active, and return that block's instructions.
+
+    The condition is an `OpLoad %bool %active` (or an SSA value the cached active flag flows into after an EXEC
+    write) in a shader that can change EXEC. In one that never does (`exec_static_true`) there are no inactive
+    lanes to guard against, `active_b()` is the constant `%true` (tests/semantic/test_active_cache.py checks no
+    `%active` load is emitted there), and the branch stays as `if (%true)` so the guarded block has the same shape."""
     blocks = parse_blocks(spv)
-    active_loads = set(re.findall(r"^\s*(%\w+) = OpLoad %bool %active\b", spv, re.M))
+    active_ssa = set(re.findall(r"^\s*(%\w+) = OpLoad %bool %active\b", spv, re.M))
+    lines = spv.splitlines()
+    grew = True
+    while grew:                              # the cached active flag after an EXEC write: OpLogicalAnd of the load
+        grew = False
+        for ln in lines:
+            m = re.match(r"\s*(%\w+) = Op", ln)
+            if m and m.group(1) not in active_ssa and \
+                    set(re.findall(r"%\w+", ln.split("=", 1)[1])) & active_ssa:
+                active_ssa.add(m.group(1))
+                grew = True
     guarded_targets = set()
     for insns in blocks.values():
         for i, ln in enumerate(insns):
             if ln.startswith("OpSelectionMerge ") and i + 1 < len(insns):
                 br = insns[i + 1]
                 m = re.match(r"OpBranchConditional (%\w+) (%\w+) (%\w+)", br)
-                if m and m.group(1) in active_loads:
+                if m and (m.group(1) in active_ssa or m.group(1) == "%true"):
                     guarded_targets.add(m.group(2))
     found = []
     for lbl, insns in blocks.items():
@@ -175,6 +190,22 @@ class ImageAtomicsGuardTests(unittest.TestCase):
                     self.assertIn("OpAtomicLoad %uint ", spv)
                     self.assertIn("OpAtomicCompareExchange %uint ", spv)
                     self.assertIn("OpLoopMerge ", spv)
+
+    def test_guard_reads_active_when_the_shader_writes_exec(self):
+        # One v_cmpx (always true here) makes EXEC writable, so exec_static_true is off and the guard must
+        # branch on the loaded %active, not the static %true shortcut.
+        spv = translate([
+            "v_mov_b32_e32 v0, 5", "v_mov_b32_e32 v1, 1", "v_mov_b32_e32 v2, 2", "v_mov_b32_e32 v3, 3",
+            "v_cmpx_eq_u32_e32 v1, 1",
+            "image_atomic_add v0, v[1:2], s[4:11] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+        ])
+        validate_spirv(spv)
+        self.assertIn("= OpLoad %bool %active", spv)
+        guarded = find_guarded_texel_block(spv)
+        self.assertEqual(len(guarded), 1)
+        insns = guarded[0][1]
+        self.assertTrue(any("OpAccessChain " in ln and "%simages" in ln for ln in insns))
+        self.assertTrue(any("= OpAtomicIAdd %uint " in ln for ln in insns))
 
     def test_cmpswap_and_bad_data_width_rejected(self):
         # Valid 2-VGPR cmpswap (2D and 3D) stays guarded and valid.
