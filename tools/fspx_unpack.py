@@ -42,8 +42,10 @@ ENDPGM = struct.pack("<I", 0xBF810000)
 ENTRY_SIZE = 16
 HEADER_SIZE = 16
 KINDS = (0, 1, 6, 7)
-# The program starts with three 12-byte VOP3 words (opcode 0x180, bits 31..16 = 0xD580) with literals that carry the
-# kind-7 hash; llvm-mc rejects them. Measured on all 29 shaders of the 1.0.2.1 DLL (docs/fspx.md).
+# The program starts with 12-byte VOP3 words (opcode 0x180, bits 31..16 = 0xD580) with literals that carry the
+# kind-7 hash; llvm-mc rejects them. Measured on all 29 shaders of the 1.0.2.1 DLL (docs/fspx.md), which have three;
+# the pipeline library's compute programs have three (2,634) or two (50) (docs/shader_library.md).
+PROLOGUE_GROUP = 12
 PROLOGUE_WORDS = (0, 3, 6)
 PROLOGUE_SIZE = 36
 STAGE_COMPUTE = 5  # PSVRuntimeInfo1 ShaderStage (DirectX): 5 = compute
@@ -140,11 +142,20 @@ def decode_kind0(b: bytes) -> dict:
     }
 
 
-def code_range(code: bytes):
-    """(start, end) of the instructions in a kind-6 program: after the 36-byte prologue when it is there, through
-    the first s_endpgm. end is None when the program has no s_endpgm."""
+def prologue_groups(code: bytes) -> int:
+    """How many 12-byte VOP3 opcode-0x180 groups `code` starts with (bits 31..16 = 0xD580): 3 in the DLL's
+    programs and most library programs, 2 in 50 of the library's compute programs; one or none is no prologue."""
     words = struct.unpack_from(f"<{len(code) // 4}I", code)
-    start = PROLOGUE_SIZE if len(words) > 8 and all(words[k] >> 16 == 0xD580 for k in PROLOGUE_WORDS) else 0
+    groups = 0
+    while 3 * groups < len(words) and words[3 * groups] >> 16 == 0xD580:
+        groups += 1
+    return groups if groups >= 2 and len(words) > 3 * groups else 0
+
+
+def code_range(code: bytes):
+    """(start, end) of the instructions in a kind-6 program: after the prologue when it is there, through the
+    first s_endpgm. end is None when the program has no s_endpgm."""
+    start = PROLOGUE_GROUP * prologue_groups(code)
     pos = code.find(ENDPGM, start)
     while pos >= 0 and pos % 4:
         pos = code.find(ENDPGM, pos + 1)
@@ -169,7 +180,7 @@ def unpack_payload(payload: bytes):
     meta = {
         "version": struct.unpack_from("<I", payload, 4)[0],
         "directory": {str(k): [o, s] for k, (o, s) in sorted(entries.items())},
-        "code": {"start": start, "end": end, "prologue": start == PROLOGUE_SIZE},
+        "code": {"start": start, "end": end, "prologue": start > 0},
         **decode_kind0(blob[0]),
     }
     return (meta, blob), 0

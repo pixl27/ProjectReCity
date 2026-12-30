@@ -349,7 +349,8 @@ class SmemTranslatorGenTests(unittest.TestCase):
         for line in ("s_buffer_load_dword vcc_lo, s[0:3], 0",
                      "s_buffer_load_dword vcc_hi, s[0:3], 4",
                      "s_buffer_load_dword m0, s[0:3], 8",
-                     "s_load_dwordx2 vcc, s[0:1], 0"):
+                     "s_load_dwordx2 vcc, s[0:1], 0",
+                     "s_load_dwordx4 [s104,s105,vcc_lo,vcc_hi], vcc, 0x100"):
             with self.subTest(line=line):
                 g = rdna2spirv.Gen("ps")
                 ins = parse_line(line)
@@ -387,12 +388,13 @@ class SmemBodyEvaluator:
     which makes every address read an Xbox VA.
     """
 
-    def __init__(self, gen, sgpr, memory, heap_base=0):
+    def __init__(self, gen, sgpr, memory, heap_base=0, vcc=(0, 0)):
         self.consts = {name: value for value, name in gen.consts.items()}
         self.consts.update({name: value for value, name in gen.lconsts.items()})
         self.sgpr = dict(sgpr)
         self.memory = memory
         self.heap_base = heap_base
+        self.vcc = (vcc[0] & MASK32, vcc[1] & MASK32)
         self.ids = {}
         self.reads = []          # byte address of every PhysicalStorageBuffer dword load, in order
         lines = [line.split() for line in gen.body]
@@ -454,6 +456,8 @@ class SmemBodyEvaluator:
             if kind != "psb":
                 raise AssertionError(f"PSB access chain on {kind}")
             value = ("mem", (address + 4 * self._value(args[1])) & MASK64)
+        elif op == "OpLoad" and ty == "%uint" and args[0] in ("%vcc", "%vcc_hi"):
+            value = self.vcc[0] if args[0] == "%vcc" else self.vcc[1]
         elif op == "OpLoad" and ty == "%uint":
             kind, where = self._value(args[0])
             if kind == "sgpr":
@@ -543,6 +547,20 @@ class SmemSoffsetImmTranslatorTests(unittest.TestCase):
         ev, offsets, _ = self.run_load("s_load_dword s12, s[24:25], s40 offset:0x4", pointer=True)
         self.assertEqual(offsets, [12])
         self.assertEqual(ev.sgpr[12], 0x5EED000C)
+
+    def test_s_load_pointer_in_vcc_pair(self):
+        # s_load_dwordx4 s[16:19], vcc, 0x10: the 64-bit pointer is the VCC pair (vcc_lo, vcc_hi), the operand form
+        # 50 of the library's compute programs use (lib_cs_01631 family); llvm-mc prints the base as "vcc".
+        g = rdna2spirv.Gen("ps")
+        ins = parse_line("s_load_dwordx4 s[16:19], vcc, 0x10")
+        g.scalar_load(ins["op"], ins["args"], ins["mods"])
+        bank = SmemMemoryBank()
+        base = 0x300004010
+        for off in range(0, 0x40, 4):
+            bank.write_dword(base + off, 0x5EED0000 | off)
+        ev = SmemBodyEvaluator(g, {}, bank, vcc=(0x00004010, 0x3))
+        self.assertEqual(ev.reads, [base + 0x10 + 4 * i for i in range(4)])
+        self.assertEqual([ev.sgpr[16 + i] for i in range(4)], [0x5EED0010 + 4 * i for i in range(4)])
 
     def test_multi_dword_soffset_plus_imm(self):
         cases = [

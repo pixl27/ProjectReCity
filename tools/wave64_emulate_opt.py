@@ -139,6 +139,8 @@ _ALWAYS_BARRIER_OPS = frozenset({
     "v_permlane16_b32", "v_permlanex16_b32",
     "ds_bpermute_b32", "ds_permute_b32", "ds_swizzle_b32",
     "s_wqm_b32", "s_wqm_b64",
+    # ds_append counts the active lanes with wave_mask(exec) before its atomic: an exchange round (barrier).
+    "ds_append",
 })
 
 _VOTED_BRANCHES = frozenset({

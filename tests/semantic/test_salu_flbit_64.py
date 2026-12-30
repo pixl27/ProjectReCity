@@ -123,9 +123,17 @@ class Flbit64Tests(unittest.TestCase):
         self.assertEqual(run_lines(["s_flbit_i32_b64 s0, 1"])[0], 63)
         self.assertEqual(run_lines(["s_flbit_i32_i64 s0, -1"])[0], M32)
 
-    def test_lane_mask_source_is_rejected(self):
-        with self.assertRaises(rdna2spirv.Unsupported):
-            run_lines(["s_flbit_i32_b64 s0, exec"])
+    def test_lane_mask_source_translates(self):
+        # A lane-mask source is the wave's 64 real bits (Gen.wave_mask); the per-lane values are covered by
+        # test_salu_flbit_lane_mask.
+        if _TMP_DIR is None:
+            setUpModule()
+        with open(_SRC_PATH, "w", encoding="utf-8") as f:
+            f.write("; test_salu_flbit64 exec\n\ts_flbit_i32_b64 s0, exec\n\ts_endpgm\n")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            spv = rdna2spirv.translate(_SRC_PATH)
+        self.assertTrue(spv)
 
 
 if __name__ == "__main__":

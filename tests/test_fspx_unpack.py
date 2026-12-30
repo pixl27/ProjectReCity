@@ -144,6 +144,15 @@ class Kind0AndCode(unittest.TestCase):
         self.assertEqual(fspx_unpack.code_range(program(with_prologue=False)), (0, 12 + 4))
         self.assertEqual(fspx_unpack.code_range(program(endpgm=False))[1], None)
 
+    def test_two_group_prologue(self):
+        # 50 of the library's compute programs start with two 12-byte groups instead of three (shader_library.md).
+        two = b"".join(struct.pack("<III", 0xD5800000 | lo, 0x03FF0000, 0x12345678) for lo in (0x1111, 0x2222))
+        code = two + V_MOV * 3 + ENDPGM
+        self.assertEqual(fspx_unpack.prologue_groups(code), 2)
+        self.assertEqual(fspx_unpack.code_range(code), (24, 24 + 12 + 4))
+        self.assertEqual(fspx_unpack.prologue_groups(two[:12] + V_MOV + ENDPGM), 0)  # one group is not a prologue
+        self.assertEqual(fspx_unpack.prologue_groups(two), 0)  # no instruction after it
+
     def test_unaligned_endpgm_bytes_are_not_the_end(self):
         code = prologue() + b"\0\0" + ENDPGM + b"\0\0" + V_MOV + ENDPGM
         start, end = fspx_unpack.code_range(code)

@@ -1607,6 +1607,10 @@ class StructuredEmulationTests(unittest.TestCase):
         clean, _, _, _, _ = wave64_emulate_opt._classify_block_body([and_vcc], {}, {id(and_vcc)}, frozenset())
         self.assertFalse(clean)
 
+        # ds_append counts the active lanes with wave_mask(exec): it always runs an exchange (a barrier).
+        ds_append = {"op": "ds_append", "args": [{"k": "vgpr", "r": 0, "n": 1}], "mods": ()}
+        self.assertTrue(wave64_emulate_opt._insn_may_barrier(ds_append, {}, set()))
+
         # _is_uniform_scc_safe rejects 32-bit logic with live SCC reading a masked slist.
         and_mask32 = {"op": "s_and_b32", "args": [sgpr(8), pair_45, sgpr(6)], "mods": ()}
         self.assertFalse(wave64_emulate_opt._is_uniform_scc_safe([[and_mask32]], {id(and_mask32): {4: "mask"}}, {id(and_mask32)}))

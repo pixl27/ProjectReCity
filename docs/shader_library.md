@@ -81,7 +81,10 @@ have the sizes and shapes of the four [FSPX](fspx.md) kinds:
 
 **Programs.** 52 to 239,464 bytes (median 3,968; 238,829,764 in total), padded to 256 bytes with `s_code_end`.
 21,463 of them start with the 36-byte prologue FSPX programs have, three 12-byte VOP3 opcode-0x180 words with
-literals (`fspx_unpack.code_range` finds it); 59 have none. The code runs from there to the last 4-byte-aligned
+literals (`fspx_unpack.code_range` finds it); 59 have none. Among the 2,684 compute programs, 2,634 start with
+three of those 12-byte groups and 50 with two (24 bytes, words 0 and 3 with bits 31..16 = 0xD580, then
+`s_inst_prefetch`); `fspx_unpack.prologue_groups` counts 2 or 3 and `code_range` skips either (measured
+2026-12-27 over `<work>/library/fspx`). The code runs from there to the last 4-byte-aligned
 `s_endpgm`, as for FSSM blobs. 579 of the first 3,000 pixel programs have more than one. Ending at the first one,
 as for FSPX, cut off code their branches reach: 2,281 "branch target outside code" and 1,662 "branch into data" over
 all stages.
@@ -155,9 +158,17 @@ What stops the rest, by the translator's message:
   `[s100,...,vcc_lo,vcc_hi]` lists (design.md *Scalar/buffer memory*).
 * **443: an instruction llvm-mc prints with another encoding than the blob's** (`v_fma_mix*`, `v_interp_p2_f16`):
   the existing `check_printed_encodings` refusal.
-* **90 CS: "CS thread-group-size SGPR"**: RSRC2 `TG_SIZE_EN`, which no FSSM compute shader sets.
+* **90 CS: "CS thread-group-size SGPR"**: RSRC2 `TG_SIZE_EN`, which no FSSM compute shader sets. The translator
+  now writes that SGPR (`design.md`, *Compute shaders*; `tests/semantic/test_cs_tg_size.py`), so these 90 no
+  longer stop there; the counts above are from before that change.
+* Since that measurement the translator also accepts `v_cmp` to `vcc_hi` in wave32 (a scalar data register there),
+  `s_bitreplicate_b64_b32` to an EXEC/VCC lane-mask destination from scalar data, `s_*_saveexec_b32` into wave32
+  `vcc_hi` with `vcc_hi` read back as a mask operand, and `ds_append` (a wave-scalar append to `M0 + offset`); the
+  requested pipeline library compute programs that stopped on those now translate too (`tests/test_translate.py`,
+  `tests/semantic/test_cs_bitreplicate_exec.py`, `tests/semantic/test_cs_saveexec_vcc_hi.py`,
+  `tests/semantic/test_lds_append.py`).
 * **68 translate but fail `spirv-val`**, mostly "requires a previous definition".
-* Fewer than 30 each: `ds_append`, `s_bitreplicate_b64_b32` and `s_flbit_i32_b64` on a lane mask, `v_cmp` and mask
+* Fewer than 30 each: `s_bitreplicate_b64_b32` and `s_flbit_i32_b64` on a lane mask, `v_cmp` and mask
   destinations, 25 branches into data, 10 undecodable words that can't be re-anchored, and a few `vcc`/`ttmp`
   operands.
 * Programs with no source container: a PS or MS one has no signatures and is `Unsupported` (the reads now raise

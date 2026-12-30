@@ -8,7 +8,10 @@ import spirv_asm
 
 class MeshAllocSingleWriterTests(unittest.TestCase):
     def test_ms_alloc_req_single_writer_guard(self):
-        """SHADER-766: s_sendmsg(MSG_GS_ALLOC_REQ) restricts OpStore %ms_counts to local_index == 0."""
+        """SHADER-766: s_sendmsg(MSG_GS_ALLOC_REQ) restricts OpStore %ms_counts to lane 0 of the sending wave
+        (local_index & 63 in wave64, local_index & 31 in wave32). Not local_index == 0: a shader may have another
+        wave send the request (ms_wave_info_s3 has wave 0 skip it with s_cbranch_scc1 and wave 1 send it), and then
+        no invocation stored the counts and OpSetMeshOutputsEXT got 0 0."""
         for mesh_compute in (False, True):
             orig_mc = rdna2spirv.MESH_COMPUTE
             try:
@@ -27,8 +30,9 @@ class MeshAllocSingleWriterTests(unittest.TestCase):
                 # 1. OpStore %ms_counts must be present
                 self.assertIn("OpStore %ms_counts", body_text)
 
-                # 2. Must load %local_index and compare to 0
+                # 2. Must load %local_index, take the wave lane (mask 31 / 63) and compare that to 0
                 self.assertIn("= OpLoad %uint %local_index", body_text)
+                self.assertRegex(body_text, r"%\w+ = OpBitwiseAnd %uint %\w+ %c(?:1f|3f)")   # wave32 or wave64 lane mask
                 self.assertRegex(body_text, r"%(\w+) = OpIEqual %bool %(\w+) %c0")
 
                 # 3. Must have structured selection merge and conditional branch
