@@ -2050,6 +2050,28 @@ Pipeline creation:
 - Pipeline caches: graphics and compute PSOs use one `VkPipelineCache` per device. On first use the runtime reads
   the `pipelines` build stage's `pipeline_cache.bin` beside the executable if its Vulkan header matches the device
   and pipeline-cache UUID. When the file is absent or incompatible, the runtime starts with an empty cache.
+  While it runs, a background writer wakes every ten seconds and, when pipelines were created since its last
+  write, saves the cache back to that file through a temporary file renamed over it, so a run that ends while
+  saving leaves the previous file intact. The driver takes minutes on the largest ray-tracing pipelines, and a
+  run that ends early leaves what it did compile to the next one. On Linux, a cache written by the native
+  `vk_pipeline_check` was not reused by the Wine-hosted runtime (the driver compiled the same pipeline
+  differently in the two processes; the pipeline key matched but its option hash did not), while the runtime's
+  own file does match.
+- Compute pipelines whose shader module is over 2 MiB are not built in `CreateComputePipelineState`: the driver
+  takes minutes and gigabytes of host memory for the largest of them (a 15 MB screen-probe shader took over 25
+  minutes and 21 GB on an RTX 3060), and a loader worker sitting there holds the pool permits a boot job waits
+  on. Their shader module and layout are made at creation and the pipeline is built on the first
+  `SetPipelineState` that binds it, one at a time through a device-wide gate; a PSO that is created but never
+  bound compiles nothing. A deferred compile that fails is logged once and remembered: every later bind fails the
+  same way without retrying, and the list records no pipeline for the draw or dispatch. Smaller compute pipelines
+  are built at creation as before.
+- Graphics pipelines with a stage over 512 KiB of SPIR-V are deferred the same way: not built in the pipeline
+  state's creation, built on the first `SetPipelineState` that binds it, through the same gate, with a failed
+  compile logged once and later binds failing the same way without retrying. The retail title
+  precompiles its weather, studio and shadow shader permutations on job workers at load: their pixel stages are
+  0.6-1.6 MB and took 4-69 s each on an RTX 3060 (median 7.6 s between 512 KiB and 1 MiB, 11.6 s between 1 and
+  2 MiB), a batch that held the loading job for minutes and climbed toward 20 GB of host memory. Stages under
+  512 KiB compile in under a second typically (measured 6-2980 ms, median 87 ms) and stay eager.
   The offline checker matches the runtime's layout and subgroup request for compute shaders with no descriptor
   bindings and the standard 144-byte push-constant range.
   `GetCachedBlob` records the vendor, device, driver version, `pipelineCacheUUID` and a SHA-256 of the description

@@ -401,6 +401,12 @@ struct RootArgumentLayout {
 const RootArgumentLayout* root_signature_layout(ID3D12RootSignature* signature);
 std::uintptr_t compute_pipeline_id(ID3D12PipelineState* pipeline);
 std::uintptr_t graphics_pipeline_id(ID3D12PipelineState* pipeline);
+// Builds a deferred compute pipeline (a large shader module) before the first command list binds it; true when
+// the pipeline is ready.
+bool ensure_compute_pipeline_ready(ID3D12PipelineState* pipeline);
+// Builds a deferred graphics pipeline (a large shader stage) before the first command list binds it; true when the
+// pipeline is ready.
+bool ensure_graphics_pipeline_ready(ID3D12PipelineState* pipeline);
 // What each stage of a Vulkan device's PSO asked for (src/subgroup_size.h), in creation order; null for another PSO.
 const std::vector<recity::SubgroupRequest>* pipeline_subgroup_requests(ID3D12PipelineState* pipeline);
 
