@@ -342,6 +342,36 @@ HRESULT write_destination(const ConsoleRequest& req, const std::uint8_t* data, s
     return S_OK;
 }
 
+// BCPack requests have no decoder yet: fill their destination with zeros. The destination size comes from the
+// request (up to 4 GiB), so no allocation is sized from it: a plain destination is memset, and a page-array
+// destination is filled one 64 KiB page chunk at a time with a static zero block.
+HRESULT zero_destination(const ConsoleRequest& req) {
+    if ((req.options & kOptionDestinationPages) == 0) {
+        if (!req.destination && req.destination_size) return kInvalidArg;
+        if (req.destination_size)
+            std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(req.destination)), 0, req.destination_size);
+        return S_OK;
+    }
+    if (!req.destination) return kInvalidArg;
+    constexpr std::uint32_t kChunk = 0x10000;
+    static const std::uint8_t zeros[kChunk] = {};
+    const std::uint64_t pages = req.destination;
+    const std::size_t first = static_cast<std::size_t>(req.destination_offset & 0xffffu);
+    for (std::uint32_t done = 0; done < req.destination_size;) {
+        const std::size_t at = first + done;
+        const std::size_t in_page = at % kChunk;
+        ConsoleRequest part = req;
+        part.destination = pages + (at / kChunk) * sizeof(std::uint64_t);
+        part.destination_offset = in_page;
+        part.destination_size =
+            std::min<std::uint32_t>(req.destination_size - done, kChunk - static_cast<std::uint32_t>(in_page));
+        const HRESULT hr = write_destination(part, zeros, part.destination_size);
+        if (FAILED(hr)) return hr;
+        done += part.destination_size;
+    }
+    return S_OK;
+}
+
 HRESULT execute_request(const ConsoleRequest& req) {
     if ((req.options & kReservedOptions) != 0) {
         log_request_failure("reserved options bits set", req, kInvalidArg);
@@ -366,8 +396,7 @@ HRESULT execute_request(const ConsoleRequest& req) {
                          "[rt] dstorage: BCPack decompression is not implemented yet; filling the destination with "
                          "zeros (black blocks) so the title keeps loading\n");
         }
-        std::vector<std::uint8_t> zeros(req.destination_size, 0);
-        const HRESULT zhr = write_destination(req, zeros.data(), req.destination_size);
+        const HRESULT zhr = zero_destination(req);
         if (FAILED(zhr)) {
             log_request_failure("BCPack zero fill could not write the destination", req, zhr);
             return zhr;
