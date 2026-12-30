@@ -555,6 +555,26 @@ std::filesystem::path shader_directory_from_file(const std::filesystem::path& co
     return std::filesystem::path(std::u8string(text.begin(), text.end()));
 }
 
+// Title-memory imports (DeviceState::TitleMemory): ranges stay for the process lifetime, so a long session must
+// not grow them without bound or walk the page table again for a VA that was refused before. The range cap is
+// RECITY_TITLE_MEMORY_MAX_RANGES (tests; 1024 by default) and the refusal cache holds this many ranges.
+constexpr std::size_t kTitleMemoryRefusedCache = 64;
+
+std::size_t title_memory_max_ranges() {
+    constexpr std::size_t fallback = 1024;
+    char text[24] = {};
+    size_t length = 0;
+    if (getenv_s(&length, text, sizeof(text), "RECITY_TITLE_MEMORY_MAX_RANGES") != 0 || length <= 1) return fallback;
+    char* end = nullptr;
+    const unsigned long long value = std::strtoull(text, &end, 10);
+    if (end == text || *end || !value) {
+        std::fprintf(stderr, "[rt] d3d12: RECITY_TITLE_MEMORY_MAX_RANGES=%s is not a positive number: ignored\n", text);
+        return fallback;
+    }
+    std::fprintf(stderr, "[rt] d3d12: RECITY_TITLE_MEMORY_MAX_RANGES: at most %llu title-memory range(s)\n", value);
+    return static_cast<std::size_t>(value);
+}
+
 // What a device's children need from it, kept apart from the COM class so children can hold a plain pointer.
 struct DeviceState {
     VulkanDeviceInfo info;
@@ -780,9 +800,15 @@ struct DeviceState {
             VkBuffer buffer = VK_NULL_HANDLE;
             VkDeviceMemory memory = VK_NULL_HANDLE;
         };
+        struct Refused {
+            std::uint64_t base = 0, size = 0;
+        };
         std::mutex mutex;
         std::vector<Range> ranges;
+        std::vector<Refused> refused;  // page ranges that were not imported (bounded negative cache)
+        std::size_t max_ranges = 0;    // from RECITY_TITLE_MEMORY_MAX_RANGES once the first import runs
         std::once_flag refused_import;
+        std::once_flag range_cap_logged;
     } title_memory_;
     bool title_memory_disabled = false;
 
@@ -794,6 +820,7 @@ struct DeviceState {
                          std::uint64_t* device_address = nullptr) {
         if (!va || va < arena.size || title_memory_disabled) return false;
         std::lock_guard lock(title_memory_.mutex);
+        if (!title_memory_.max_ranges) title_memory_.max_ranges = title_memory_max_ranges();
         for (const TitleMemory::Range& r : title_memory_.ranges) {
             if (va < r.base || va - r.base >= r.size) continue;
             offset = va - r.base;
@@ -801,6 +828,9 @@ struct DeviceState {
             buffer = r.buffer;
             if (device_address) *device_address = r.device_address + offset;
             return true;
+        }
+        for (const TitleMemory::Refused& r : title_memory_.refused) {
+            if (va >= r.base && va - r.base < r.size) return false;
         }
         const VkDeviceSize alignment = info.host_pointer_alignment;
         if (!get_host_pointer_properties || !alignment) {
@@ -812,6 +842,19 @@ struct DeviceState {
         if (!size || size > (std::uint64_t(1) << 30) - in_page) return false;
         const std::uint64_t need = in_page + size;
         std::uint64_t bytes = (need + alignment - 1) / alignment * alignment;
+        // Remember a refused range in the bounded cache so a repeated miss does not walk the pages again.
+        const auto refuse = [&](std::uint64_t range_base, std::uint64_t range_size) {
+            if (title_memory_.refused.size() < kTitleMemoryRefusedCache)
+                title_memory_.refused.push_back({range_base, range_size});
+            return false;
+        };
+        if (title_memory_.ranges.size() >= title_memory_.max_ranges) {
+            std::call_once(title_memory_.range_cap_logged, [&] {
+                std::fprintf(stderr, "[rt] d3d12: title memory range cap reached (max %zu); va=0x%llx stays as given\n",
+                             title_memory_.max_ranges, (unsigned long long)va);
+            });
+            return refuse(base, bytes);
+        }
         // Every page has to be plain committed memory: a reserved or write-combined page is not imported.
         for (std::uint64_t at = 0; at < bytes;) {
             MEMORY_BASIC_INFORMATION region{};
@@ -822,7 +865,7 @@ struct DeviceState {
                     std::fprintf(stderr, "[rt] d3d12: title memory va=0x%llx + %llu not importable (pages)\n",
                                  (unsigned long long)va, (unsigned long long)size);
                 });
-                return false;
+                return refuse(base, bytes);
             }
             const std::uint64_t end = reinterpret_cast<std::uintptr_t>(region.BaseAddress) + region.RegionSize;
             if (end <= base + at) return false;
@@ -866,7 +909,7 @@ struct DeviceState {
                 std::fprintf(stderr, "[rt] d3d12: title memory va=0x%llx not importable (host properties)\n",
                              (unsigned long long)va);
             });
-            return false;
+            return refuse(base, bytes);
         }
         const std::uint32_t types = host.memoryTypeBits & req.memoryTypeBits;
         VkImportMemoryHostPointerInfoEXT import{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
@@ -890,12 +933,12 @@ struct DeviceState {
         }
         if (!mem) {
             vk.vkDestroyBuffer(info.device, imported, nullptr);
-            return false;
+            return refuse(base, bytes);
         }
         if (vk.vkBindBufferMemory(info.device, imported, mem, 0) != VK_SUCCESS) {
             vk.vkFreeMemory(info.device, mem, nullptr);
             vk.vkDestroyBuffer(info.device, imported, nullptr);
-            return false;
+            return refuse(base, bytes);
         }
         std::uint64_t bda = 0;
         if (need_bda && vk.vkGetBufferDeviceAddress) {
