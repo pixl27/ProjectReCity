@@ -42,6 +42,7 @@
 #include <atomic>
 #include <bit>
 #include <cctype>
+#include <chrono>
 #include <climits>
 #include <cstdlib>
 #include <filesystem>
@@ -51,8 +52,10 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <semaphore>
 #include <set>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <cwchar>
 #include <vector>
@@ -132,6 +135,44 @@ std::filesystem::path pipeline_cache_path() {
     if (!length || length >= path.size()) return {};
     path.resize(length);
     return std::filesystem::path(path).parent_path() / L"pipeline_cache.bin";
+}
+
+// Writes a pipeline cache to a temporary file beside the destination and renames it over, so a run that ends
+// while saving never leaves a truncated pipeline_cache.bin for the next one to read.
+bool write_pipeline_cache_file(const std::filesystem::path& path, const std::uint8_t* data, std::size_t size) {
+    std::filesystem::path partial = path;
+    partial += L".partial." + std::to_wstring(GetCurrentProcessId());
+    const HANDLE file = CreateFileW(partial.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                                    nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    while (ok && size > 0) {
+        const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(size, 16u << 20));
+        DWORD written = 0;
+        ok = WriteFile(file, data, chunk, &written, nullptr) != 0 && written == chunk;
+        data += chunk;
+        size -= chunk;
+    }
+    if (ok) ok = FlushFileBuffers(file) != 0;
+    CloseHandle(file);
+    if (ok) ok = MoveFileExW(partial.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    if (!ok) DeleteFileW(partial.c_str());
+    return ok;
+}
+
+// Removes partial files a killed run left behind. write_pipeline_cache_file opens its partial with share mode 0,
+// so the partial of a write in flight in another live process cannot be opened for deletion and is left alone.
+void sweep_pipeline_cache_partials(const std::filesystem::path& path) {
+    std::filesystem::path pattern = path;
+    pattern += L".partial.*";
+    WIN32_FIND_DATAW found{};
+    const HANDLE search = FindFirstFileW(pattern.c_str(), &found);
+    if (search == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            DeleteFileW((path.parent_path() / found.cFileName).c_str());
+    } while (FindNextFileW(search, &found));
+    FindClose(search);
 }
 
 // A corpus cache may be several GiB. Keep the read-only view alive through vkCreatePipelineCache
@@ -597,7 +638,17 @@ struct DeviceState {
     bool uma = false;
     recity::cached_pso::Identity pso_identity;  // what GetCachedBlob records and CachedPSO is checked against
     std::once_flag pipeline_cache_once;
+    std::once_flag pipeline_cache_saver_once;
     VkPipelineCache pipeline_cache_handle = VK_NULL_HANDLE;
+    // Pipelines created since the last write of pipeline_cache.bin, consumed by the saver below.
+    std::atomic<std::uint32_t> pipelines_since_save{0};
+    // The driver compiles the largest ray-tracing compute shaders mostly single-threaded, for minutes each and with
+    // gigabytes of host memory (one 15 MB module took over 25 minutes and 21 GB on an RTX 3060). Modules over this
+    // many bytes are compiled on first use, one at a time, instead of at pipeline creation.
+    static constexpr std::size_t kLargeModuleBytes = 2u << 20;
+    std::counting_semaphore<> large_compile_gate{1};
+    std::atomic<bool> pipeline_cache_saver_stop{false};
+    std::mutex pipeline_cache_saver_mutex;  // ~Device() takes it to wait out a save in flight
 
     VkPipelineCache pipeline_cache() {
         std::call_once(pipeline_cache_once, [this] {
@@ -610,7 +661,70 @@ struct DeviceState {
                 pipeline_cache_handle = VK_NULL_HANDLE;
         });
         // Without EXTERNALLY_SYNCHRONIZED_BIT the driver synchronizes concurrent pipeline creation using this cache.
+        if (pipeline_cache_handle)
+            std::call_once(pipeline_cache_saver_once, [this] { start_pipeline_cache_saver(); });
         return pipeline_cache_handle;
+    }
+
+    // Called after a pipeline creation succeeds: the cache now holds something pipeline_cache.bin does not.
+    void note_pipeline_created() { pipelines_since_save.fetch_add(1, std::memory_order_relaxed); }
+
+    // The driver takes minutes on the largest ray-tracing pipelines and a run often ends before the boot finishes,
+    // so the cache is written to pipeline_cache.bin (where the seed is read from) every few seconds while it has
+    // new pipelines: the next run then starts with them. Pipeline creation uses the cache internally synchronized
+    // and vkGetPipelineCacheData has no external synchronization requirement, so the snapshot needs no lock.
+    void start_pipeline_cache_saver() {
+        try {
+            const std::filesystem::path path = pipeline_cache_path();
+            if (!path.empty()) sweep_pipeline_cache_partials(path);
+            std::thread([this] {
+                for (;;) {
+                    std::this_thread::sleep_for(std::chrono::seconds(10));
+                    if (pipeline_cache_saver_stop.load(std::memory_order_acquire)) return;
+                    if (pipelines_since_save.exchange(0, std::memory_order_relaxed) == 0) continue;
+                    if (!save_pipeline_cache()) pipelines_since_save.fetch_add(1, std::memory_order_relaxed);
+                }
+            }).detach();
+        } catch (...) {
+            // No thread: the cache still seeds and works, it is just not written back.
+        }
+    }
+
+    bool save_pipeline_cache() {
+        try {
+            std::lock_guard lock(pipeline_cache_saver_mutex);
+            if (pipeline_cache_saver_stop.load(std::memory_order_acquire)) return false;
+            return save_pipeline_cache_once();
+        } catch (...) {
+            return false;  // allocation failed: try again at the next wake
+        }
+    }
+
+    bool save_pipeline_cache_once() {
+        const auto& vk = context->vk;
+        const VkPipelineCache cache = pipeline_cache();
+        if (!cache || !vk.vkGetPipelineCacheData) return false;
+        std::vector<std::uint8_t> data;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            std::size_t size = 0;
+            if (vk.vkGetPipelineCacheData(info.device, cache, &size, nullptr) != VK_SUCCESS || size < 32) return false;
+            data.resize(size);
+            const VkResult result = vk.vkGetPipelineCacheData(info.device, cache, &size, data.data());
+            if (result == VK_SUCCESS) {
+                data.resize(size);
+                break;
+            }
+            if (result != VK_INCOMPLETE || attempt == 2) return false;  // grew between the two calls: ask again
+        }
+        const std::filesystem::path path = pipeline_cache_path();
+        if (path.empty() || !write_pipeline_cache_file(path, data.data(), data.size())) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed))
+                std::fprintf(stderr, "[rt] d3d12: could not write pipeline_cache.bin\n");
+            return false;
+        }
+        std::fprintf(stderr, "[rt] d3d12: saved %zu bytes with new pipelines to pipeline_cache.bin\n", data.size());
+        return true;
     }
 
     QueueClock clock;  // what every queue's GetClockCalibration uses
@@ -4058,9 +4172,22 @@ public:
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_size{};
         subgroup_size_for(*entry, required_size, pipeline_info.stage);
         pipeline_info.layout = pipeline_.layout;
-        if (vk.vkCreateComputePipelines(dev, device_.pipeline_cache(), 1, &pipeline_info, nullptr, &pipeline_.pipeline) !=
-            VK_SUCCESS)
-            return E_FAIL;
+        const std::size_t module_bytes = words.size() * sizeof(std::uint32_t);
+        if (module_bytes > DeviceState::kLargeModuleBytes) {
+            // A module this large takes the driver minutes and gigabytes to compile, and a boot job can hold pool
+            // permits behind the worker that created it. Build the pipeline when a command list first binds it.
+            deferred_stage_ = pipeline_info.stage;
+            deferred_required_size_ = required_size;
+            if (pipeline_info.stage.pNext == &required_size) deferred_stage_.pNext = &deferred_required_size_;
+            deferred_name_ = entry->name;
+            deferred_bytes_ = module_bytes;
+            deferred_compile_.store(true, std::memory_order_release);
+        } else {
+            if (vk.vkCreateComputePipelines(dev, device_.pipeline_cache(), 1, &pipeline_info, nullptr, &pipeline_.pipeline) !=
+                VK_SUCCESS)
+                return E_FAIL;
+            device_.note_pipeline_created();
+        }
 
         // The code base: shaders read constant tables embedded in their own program through s_getpc_b64. The
         // translator's code offsets are into the bytes the key hashes (the FSSM blob, or the kind-6 program).
@@ -4076,7 +4203,49 @@ public:
         return S_OK;
     }
 
+    // Builds a deferred compute pipeline the first time a command list binds it; smaller pipelines are already built.
+    // A compile that fails is recorded once (deferred_result_) and later binds return the failure without retrying.
+    HRESULT ensure_compute_compiled() {
+        if (!deferred_compile_.load(std::memory_order_acquire)) return deferred_result_.load(std::memory_order_relaxed);
+        std::lock_guard lock(compile_mutex_);
+        if (!deferred_compile_.load(std::memory_order_relaxed)) return deferred_result_.load(std::memory_order_relaxed);
+        auto& vk = device_.context->vk;
+        const VkDevice dev = device_.info.device;
+        VkComputePipelineCreateInfo pipeline_info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pipeline_info.stage = deferred_stage_;
+        pipeline_info.layout = pipeline_.layout;
+        struct LargeCompileSlot {
+            std::counting_semaphore<>* gate;
+            LargeCompileSlot(std::counting_semaphore<>& g, bool taken) : gate(taken ? &g : nullptr) {
+                if (gate) gate->acquire();
+            }
+            ~LargeCompileSlot() {
+                if (gate) gate->release();
+            }
+            LargeCompileSlot(const LargeCompileSlot&) = delete;
+            LargeCompileSlot& operator=(const LargeCompileSlot&) = delete;
+        };
+        const LargeCompileSlot large_compile(device_.large_compile_gate, true);
+        if (vk.vkCreateComputePipelines(dev, device_.pipeline_cache(), 1, &pipeline_info, nullptr, &pipeline_.pipeline) !=
+            VK_SUCCESS)
+            return compile_failed();
+        device_.note_pipeline_created();
+        device_.context->add_pipeline(id(), pipeline_);
+        deferred_compile_.store(false, std::memory_order_release);
+        return S_OK;
+    }
+
 private:
+    // The deferred compile failed: remember the result and clear the pending flag so later binds fail immediately
+    // (the failure is logged once) instead of retrying the driver compile on every bind.
+    HRESULT compile_failed() {
+        deferred_result_.store(E_FAIL, std::memory_order_relaxed);
+        deferred_compile_.store(false, std::memory_order_release);
+        std::fprintf(stderr, "[rt] d3d12: deferred compute pipeline %s failed to compile (%zu bytes)\n",
+                     deferred_name_.c_str(), deferred_bytes_);
+        return E_FAIL;
+    }
+
     // What a graphics pipeline is made from, so variants can be built at draw time.
     struct Recipe {
         bool mesh = false;  // no vertex input or input assembly state, and no dynamic topology or strides
@@ -4178,6 +4347,7 @@ private:
         if (device_.context->vk.vkCreateGraphicsPipelines(device_.info.device, device_.pipeline_cache(), 1,
                                                           &info, nullptr, &pipeline) != VK_SUCCESS)
             return VK_NULL_HANDLE;
+        device_.note_pipeline_created();
         return pipeline;
     }
 
@@ -4206,6 +4376,15 @@ private:
     VkDeviceSize code_bytes_ = 0;
     bool registered_ = false;
     bool is_graphics_ = false;
+    // A compute module over DeviceState::kLargeModuleBytes gets its pipeline on first bind (ensure_compute_compiled).
+    std::atomic<bool> deferred_compile_{false};
+    // Result of the deferred compile: S_OK while pending or after success, E_FAIL once a compile failed.
+    std::atomic<HRESULT> deferred_result_{S_OK};
+    std::mutex compile_mutex_;
+    VkPipelineShaderStageCreateInfo deferred_stage_{};
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo deferred_required_size_{};
+    std::string deferred_name_;
+    std::size_t deferred_bytes_ = 0;
     std::vector<recity::SubgroupRequest> subgroup_requests_;  // one per stage, in creation order
     recity::cached_pso::Key cache_key_;
 };
@@ -5471,6 +5650,8 @@ public:
     }
 
     ~Device() override {
+        state_.pipeline_cache_saver_stop.store(true, std::memory_order_release);
+        { std::lock_guard lock(state_.pipeline_cache_saver_mutex); }  // wait out a save in flight
         if (state_.context) {
             {
                 std::lock_guard lock(state_.context->submit_mutex());
@@ -8840,6 +9021,11 @@ const RootArgumentLayout* root_signature_layout(ID3D12RootSignature* signature) 
 std::uintptr_t compute_pipeline_id(ID3D12PipelineState* pipeline) {
     const PipelineState* p = PipelineState::from<PipelineState>(pipeline);
     return p && p->compute() ? p->id() : 0;
+}
+
+bool ensure_compute_pipeline_ready(ID3D12PipelineState* pipeline) {
+    PipelineState* p = PipelineState::from<PipelineState>(pipeline);
+    return !p || SUCCEEDED(p->ensure_compute_compiled());
 }
 
 std::uintptr_t graphics_pipeline_id(ID3D12PipelineState* pipeline) {
