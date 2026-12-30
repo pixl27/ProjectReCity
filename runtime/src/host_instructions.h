@@ -25,7 +25,9 @@ enum class Sse4aOp { None, Extrq, Insertq };
 
 struct Sse4aInstruction {
     Sse4aOp op = Sse4aOp::None;
-    bool register_form = false;  // 0F 79: length and index come from bits [5:0] and [13:8] of the source's low qword
+    // 0F 79: EXTRQ reads length and index from the source's bits [5:0] and [13:8] (its low quadword); INSERTQ
+    // reads them from bits [69:64] and [77:72] of the source (the high quadword's first two bytes).
+    bool register_form = false;
     std::uint8_t destination = 0;
     std::uint8_t source = 0;  // equals destination for EXTRQ's immediate form
     std::uint8_t length = 0;  // raw imm8, immediate forms only
@@ -37,10 +39,11 @@ struct Sse4aInstruction {
 // testable without raising an exception.
 bool decode_sse4a(const std::uint8_t* code, std::size_t available, Sse4aInstruction& out);
 
-// Apply a decoded SSE4a instruction to the destination XMM register's low and high quadwords (`source_low` is
-// the source register's low quadword). The upper quadword is set to 0, as Zen 5 writes it. Pure and testable.
+// Apply a decoded SSE4a instruction to the destination XMM register's low and high quadwords (`source_low` and
+// `source_high` are the source register's low and high quadwords). The upper quadword is set to 0, as Zen 5
+// writes it. Pure and testable.
 void emulate_sse4a(const Sse4aInstruction& instruction, std::uint64_t& destination_low,
-                   std::uint64_t& destination_high, std::uint64_t source_low);
+                   std::uint64_t& destination_high, std::uint64_t source_low, std::uint64_t source_high);
 
 // Install the once-per-process vectored exception handler. Returns false when it could not be added.
 bool install_emulation();

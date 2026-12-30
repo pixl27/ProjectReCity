@@ -28,15 +28,12 @@ std::size_t modrm_length(const std::uint8_t* code, std::size_t available, std::s
     const std::uint8_t modrm = code[at++];
     const unsigned mod = modrm >> 6, rm = modrm & 7;
     if (mod == 3) return at;
-    bool need_sib = false;
     if (rm == 4) {
         if (at >= available) return 0;
         const std::uint8_t sib = code[at++];
-        need_sib = true;
         const unsigned base = sib & 7;
         if (mod == 0 && base == 5) return at + 4;
     }
-    (void)need_sib;
     if (mod == 0 && rm == 5) return at + 4;
     if (mod == 1) return at + 1;
     if (mod == 2) return at + 4;
@@ -94,12 +91,16 @@ bool decode_sse4a(const std::uint8_t* code, std::size_t available, Sse4aInstruct
 }
 
 void emulate_sse4a(const Sse4aInstruction& instruction, std::uint64_t& destination_low,
-                   std::uint64_t& destination_high, std::uint64_t source_low) {
+                   std::uint64_t& destination_high, std::uint64_t source_low, std::uint64_t source_high) {
     std::uint8_t raw_length = instruction.length;
     std::uint8_t raw_index = instruction.index;
     if (instruction.register_form) {
-        raw_length = static_cast<std::uint8_t>(source_low & 0x3Fu);
-        raw_index = static_cast<std::uint8_t>((source_low >> 8) & 0x3Fu);
+        // EXTRQ xmm1, xmm2: length = xmm2[5:0], index = xmm2[13:8] (the low quadword). INSERTQ xmm1, xmm2:
+        // length = xmm2[69:64], index = xmm2[77:72] -- the high quadword, because the low one carries the bits
+        // INSERTQ inserts.
+        const std::uint64_t fields = instruction.op == Sse4aOp::Insertq ? source_high : source_low;
+        raw_length = static_cast<std::uint8_t>(fields & 0x3Fu);
+        raw_index = static_cast<std::uint8_t>((fields >> 8) & 0x3Fu);
     }
     const unsigned length = raw_length & 63u;
     const unsigned index = raw_index & 63u;
@@ -233,27 +234,56 @@ bool emulate_clzero_loop(CONTEXT& ctx, const std::uint8_t* p) {
     return true;
 }
 
+// Copies up to `want` bytes from `p` into `out` and returns the count readable without faulting: an instruction
+// in the last bytes of a page can straddle into an unmapped page, and the handler must not fault itself.
+std::size_t copy_readable(const std::uint8_t* p, std::size_t want, std::uint8_t* out) {
+    const std::uintptr_t headroom = 0x1000 - (reinterpret_cast<std::uintptr_t>(p) & 0xFFF);
+    if (headroom >= want) {
+        std::memcpy(out, p, want);
+        return want;
+    }
+    __try {
+        std::memcpy(out, p, want);
+        return want;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        std::memcpy(out, p, headroom);
+        return headroom;
+    }
+}
+
+void log_emulated(const char* name, const void* rip, std::size_t len) {
+    static std::atomic<unsigned> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+        std::fprintf(stderr, "[rt] cpu: %s emulated at rip=%p (stepped over %zu byte%s)\n", name, rip, len,
+                     len == 1 ? "" : "s");
+    }
+}
+
 LONG CALLBACK illegal_instruction_handler(PEXCEPTION_POINTERS info) {
     if (!info || !info->ExceptionRecord || !info->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
     if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return EXCEPTION_CONTINUE_SEARCH;
     auto* ctx = info->ContextRecord;
     const auto* rip = reinterpret_cast<const std::uint8_t*>(ctx->Rip);
     if (!rip) return EXCEPTION_CONTINUE_SEARCH;
-    const char* name = nullptr;
-    const std::size_t len = emulate_length(rip, 15, &name);
-    if (!len) return EXCEPTION_CONTINUE_SEARCH;
-    if (name && (std::strcmp(name, "EXTRQ") == 0 || std::strcmp(name, "INSERTQ") == 0)) {
-        Sse4aInstruction instruction;
-        if (!decode_sse4a(rip, 15, instruction)) return EXCEPTION_CONTINUE_SEARCH;
+    std::uint8_t code[15];
+    const std::size_t available = copy_readable(rip, sizeof(code), code);
+    Sse4aInstruction instruction;
+    if (decode_sse4a(code, available, instruction)) {
         M128A& destination = xmm_register(*ctx, instruction.destination);
         const M128A& source = xmm_register(*ctx, instruction.source);
         std::uint64_t low = destination.Low;
         std::uint64_t high = destination.High;
-        emulate_sse4a(instruction, low, high, source.Low);
+        emulate_sse4a(instruction, low, high, source.Low, source.High);
         destination.Low = low;
         destination.High = high;
         ctx->Rip += static_cast<DWORD64>(instruction.size);
-    } else if (name && std::strcmp(name, "CLZERO") == 0) {
+        log_emulated(instruction.op == Sse4aOp::Extrq ? "EXTRQ" : "INSERTQ", rip, instruction.size);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    const char* name = nullptr;
+    const std::size_t len = emulate_length(code, available, &name);
+    if (!len) return EXCEPTION_CONTINUE_SEARCH;
+    if (name && std::strcmp(name, "CLZERO") == 0) {
         // CLZERO is not a hint: it zeroes the 64-byte line at RAX. Stepping over it leaves the caller's memory
         // uncleared (the title zeroes a kernel/command context with CLZERO loops every frame).
         if (!emulate_clzero_loop(*ctx, rip)) {
@@ -263,11 +293,7 @@ LONG CALLBACK illegal_instruction_handler(PEXCEPTION_POINTERS info) {
     } else {
         ctx->Rip += static_cast<DWORD64>(len);
     }
-    static std::atomic<unsigned> logged{0};
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
-        std::fprintf(stderr, "[rt] cpu: %s emulated at rip=%p (stepped over %zu byte%s)\n", name ? name : "instruction",
-                     static_cast<const void*>(rip), len, len == 1 ? "" : "s");
-    }
+    log_emulated(name ? name : "instruction", rip, len);
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 

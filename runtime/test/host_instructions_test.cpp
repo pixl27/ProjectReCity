@@ -61,7 +61,7 @@ int main() {
               "INSERTQ immediate decode: dest xmm0, source xmm1, len 16, index 16");
         std::uint64_t low = 0x1122334455667788ull;
         std::uint64_t high = 0xFFFFFFFFFFFFFFFFull;
-        emulate_sse4a(instruction, low, high, 0xAABBCCDDEEFF0011ull);
+        emulate_sse4a(instruction, low, high, 0xAABBCCDDEEFF0011ull, 0);
         check(low == 0x1122334400117788ull && high == 0, "INSERTQ inserts the low 16 bits at bit 16");
     }
     {
@@ -77,7 +77,7 @@ int main() {
               "EXTRQ immediate decode: dest xmm0, len 8, index 8");
         std::uint64_t low = 0x1122334455667788ull;
         std::uint64_t high = 0xDEADBEEFCAFEBABEull;
-        emulate_sse4a(instruction, low, high, 0);
+        emulate_sse4a(instruction, low, high, 0, 0);
         check(low == 0x77ull && high == 0, "EXTRQ extracts 8 bits at bit 8 and clears the upper quadword");
     }
     {
@@ -90,11 +90,12 @@ int main() {
               "EXTRQ register form decodes");
         std::uint64_t low = 0x1122334455667788ull;
         std::uint64_t high = 1;
-        emulate_sse4a(instruction, low, high, 0x0808ull);
+        emulate_sse4a(instruction, low, high, 0x0808ull, 0);
         check(low == 0x77ull && high == 0, "EXTRQ register form takes length 8 and index 8 from the source");
     }
     {
-        // INSERTQ xmm0, xmm0 (register form): source bits [69:64] length and [77:72] index.
+        // INSERTQ xmm0, xmm0 (register form): length and index come from the source's bits [69:64] and [77:72]
+        // -- its high quadword; the low quadword carries the bits to insert.
         const unsigned char insertq_reg[] = {0xF2, 0x0F, 0x79, 0xC0};
         Sse4aInstruction instruction;
         check(decode_sse4a(insertq_reg, sizeof(insertq_reg), instruction) &&
@@ -103,8 +104,9 @@ int main() {
               "INSERTQ register form decodes");
         std::uint64_t low = 0x1122334455667788ull;
         std::uint64_t high = 1;
-        emulate_sse4a(instruction, low, high, 0x0000000000001010ull);
-        check(low == 0x1122334410107788ull && high == 0, "INSERTQ register form takes length/index from the source");
+        emulate_sse4a(instruction, low, high, 0xAABBCCDDEEFF0011ull, 0x0000000000001010ull);
+        check(low == 0x1122334400117788ull && high == 0,
+              "INSERTQ register form takes length/index from the source's high quadword");
     }
     {
         // REX.R extends the destination to xmm8.
@@ -117,6 +119,16 @@ int main() {
         const unsigned char bad_extrq[] = {0x66, 0x0F, 0x78, 0xC8, 0x08, 0x08};  // reg field 1, not /0
         check(!decode_sse4a(bad_extrq, sizeof(bad_extrq), instruction), "66 0F 78 /1 is not EXTRQ");
         check(emulate_length(bad_extrq, sizeof(bad_extrq), &name) == 0, "66 0F 78 /1 is not emulated");
+        const unsigned char vmread[] = {0x0F, 0x78, 0xC0, 0x90};  // bare 0F 78 is VMREAD
+        const unsigned char vmwrite[] = {0x0F, 0x79, 0xC0, 0x90};  // bare 0F 79 is VMWRITE
+        check(!decode_sse4a(vmread, sizeof(vmread), instruction), "0F 78 without a 66/F2 prefix is not EXTRQ");
+        check(emulate_length(vmread, sizeof(vmread), &name) == 0, "0F 78 without a prefix is not emulated");
+        check(!decode_sse4a(vmwrite, sizeof(vmwrite), instruction), "0F 79 without a 66/F2 prefix is not INSERTQ");
+        check(emulate_length(vmwrite, sizeof(vmwrite), &name) == 0, "0F 79 without a prefix is not emulated");
+        const unsigned char insertq_rexb[] = {0xF2, 0x41, 0x0F, 0x79, 0xC1};  // REX.B: source xmm9
+        check(decode_sse4a(insertq_rexb, sizeof(insertq_rexb), instruction) && instruction.register_form &&
+                  instruction.destination == 0 && instruction.source == 9,
+              "REX.B extends INSERTQ's register-form source to xmm9");
     }
 #if defined(_WIN32)
     {
@@ -148,6 +160,44 @@ int main() {
             alignas(16) std::uint64_t field[2] = {0x1122334455667788ull, 0xDEADBEEFCAFEBABEull};
             reinterpret_cast<RunFn>(code)(field, nullptr);
             check(field[0] == 0x77ull && field[1] == 0, "executed EXTRQ produces the emulated result on an Intel host");
+
+            // mov rax, buf; mov rcx, buf+0x80; clzero; add rax, 0x40; cmp rax, rcx; jb back; ret -- the canonical
+            // zeroing loop completes in one trap on an Intel host and runs natively on an AMD one.
+            auto* buf = static_cast<unsigned char*>(
+                VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            check(buf != nullptr, "VirtualAlloc for the CLZERO loop test");
+            if (buf) {
+                std::memset(buf, 0xAA, 0x82);
+                unsigned char clzero_program[64];
+                std::size_t cn = 0;
+                auto emit_u64 = [&](std::uint64_t v) {
+                    std::memcpy(clzero_program + cn, &v, 8);
+                    cn += 8;
+                };
+                clzero_program[cn++] = 0x48;
+                clzero_program[cn++] = 0xB8;  // mov rax, imm64
+                emit_u64(reinterpret_cast<std::uint64_t>(buf));
+                clzero_program[cn++] = 0x48;
+                clzero_program[cn++] = 0xB9;  // mov rcx, imm64
+                emit_u64(reinterpret_cast<std::uint64_t>(buf) + 0x80);
+                static const unsigned char clzero_loop[] = {
+                    0x0F, 0x01, 0xFC,        // clzero
+                    0x48, 0x83, 0xC0, 0x40,  // add rax, 0x40
+                    0x48, 0x39, 0xC8,        // cmp rax, rcx
+                    0x72, 0xF4,              // jb -12, back to the clzero
+                };
+                std::memcpy(clzero_program + cn, clzero_loop, sizeof(clzero_loop));
+                cn += sizeof(clzero_loop);
+                clzero_program[cn++] = 0xC3;  // ret
+                std::memcpy(code, clzero_program, cn);
+                FlushInstructionCache(GetCurrentProcess(), code, cn);
+                reinterpret_cast<RunFn>(code)(nullptr, nullptr);
+                bool zeroed = true;
+                for (int i = 0; i < 0x80; ++i) zeroed = zeroed && buf[i] == 0;
+                check(zeroed && buf[0x80] == 0xAA && buf[0x81] == 0xAA,
+                      "executed CLZERO loop zeroes its 128-byte range and leaves the rest alone");
+                VirtualFree(buf, 0, MEM_RELEASE);
+            }
             VirtualFree(code, 0, MEM_RELEASE);
         }
     }
