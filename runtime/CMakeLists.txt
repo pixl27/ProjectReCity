@@ -110,6 +110,7 @@ if(WIN32 AND RECITY_BUILD_WINDOWS_RUNTIME)
   add_executable(gta6rt
     src/main.cpp
     src/host_cpu.cpp
+    src/host_instructions.cpp
     src/pe_loader.cpp
     shims/registry.cpp
     shims/file_system.cpp

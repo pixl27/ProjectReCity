@@ -30,6 +30,7 @@
 #include "base_reservation.h"
 #include "code_hooks.h"
 #include "host_cpu.h"
+#include "host_instructions.h"
 #include "mods.h"
 #include "pe_loader.h"
 #include "../shims/d3d12_trace.h"
@@ -110,6 +111,9 @@ int wmain(int argc, wchar_t** argv) {
             std::fprintf(stderr, "%s\n", rt::host_cpu::message(missing).c_str());
             return rt::host_cpu::kExitCode;
         }
+    // Host CPU instructions the console's Zen 2 core has and some Intel CPUs lack (src/host_instructions.h): the
+    // handler recognises them inside mapped game code and emulates them (or steps over the cache hints).
+    if (init || run) rt::host_instructions::install_emulation();
     // The console folders are fixed once, as absolute paths. A bare image name (`gta6rt --run game.exe` from the
     // game folder) has an empty parent path, which left GAME: with no root; and a relative --game-dir or --overlay
     // would follow the title's later SetCurrentDirectory. If absolute() fails the path stays as given.
