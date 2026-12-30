@@ -160,11 +160,23 @@ int main() {
     EXPECT(texel[2] >= 189 && texel[2] <= 193);
     EXPECT(texel[3] == 255);
 
+    // The sibling pair on a typed BGRA8 texture (B, G, R, A bytes): accepted and encoded like the RGBA8 pair.
+    EXPECT(clear_one(device.p, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, true, texel) == 0);
+    EXPECT(texel[0] >= 222 && texel[0] <= 228);  // blue, 0.75 linear
+    EXPECT(texel[1] >= 133 && texel[1] <= 139);  // green, 0.25 linear
+    EXPECT(texel[2] >= 185 && texel[2] <= 190);  // red, 0.5 linear
+    EXPECT(texel[3] == 255);
+    EXPECT(clear_one(device.p, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM, true, texel) == 0);
+    EXPECT(texel[0] >= 189 && texel[0] <= 193);
+    EXPECT(texel[1] >= 62 && texel[1] <= 66);
+    EXPECT(texel[2] >= 126 && texel[2] <= 129);
+    EXPECT(texel[3] == 255);
+
     // The resource's own format through a null view description still clears (the pair logic leaves it alone).
     EXPECT(clear_one(device.p, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, false, texel) == 0);
     EXPECT(texel[0] >= 126 && texel[0] <= 129);
 
-    // The other three sibling pairs create and keep their format (BGRA8 in both orders, RGBA8 SRGB created).
+    // The other sibling formats (BGRA8 in both orders, RGBA8 SRGB) create and keep their format.
     for (const DXGI_FORMAT format : {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
                                     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB}) {
         const auto text = texture_desc(format, 4, 4);

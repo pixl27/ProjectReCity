@@ -6255,6 +6255,8 @@ public:
                                         !(rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
             const bool typed_rgba8 = rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
                 rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || rd.Format == DXGI_FORMAT_R8G8B8A8_UINT;
+            const bool typed_bgra8 = rd.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                rd.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
             // An RGBA8 or BGRA8 texture whose castable list names the RTV's format in the other channel order, or
             // across B8G8R8X8 and B8G8R8A8, gets an RTV in that format.
             const DXGI_FORMAT asked = desc && desc->Format != DXGI_FORMAT_UNKNOWN ? desc->Format : rd.Format;
@@ -6285,7 +6287,7 @@ public:
                 if (rd.Format != DXGI_FORMAT_R9G9B9E5_SHAREDEXP || !(rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
                     (desc && desc->Format != DXGI_FORMAT_UNKNOWN && desc->Format != rd.Format))
                     view = {};
-            } else if (typeless_color || typed_rgba8 || cast_listed || typed_bgra8_listed) {
+            } else if (typeless_color || typed_rgba8 || typed_bgra8 || cast_listed || typed_bgra8_listed) {
                 const DXGI_FORMAT requested = asked;
                 // A typed UNORM RGBA8 resource with a castable list may be viewed in a listed family format
                 // (D3D-85's committed path, D3D-90's placed one): its image is mutable and lists the view
