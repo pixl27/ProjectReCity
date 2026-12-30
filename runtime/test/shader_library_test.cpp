@@ -327,6 +327,13 @@ int huffman_lut_checks() {
                 std::vector<std::uint8_t> trunc(w.bytes.begin(), w.bytes.begin() + cut);
                 CHECK(!zlib_inflate(trunc, out, expected.size()));
             }
+            // Partial output: with allow_partial the decoder stops cleanly at the limit; without it the same
+            // request fails (a stream larger than the destination).
+            std::vector<std::uint8_t> part;
+            const std::size_t half = expected.size() / 2;
+            CHECK(zlib_inflate(w.bytes, part, half, true) && part.size() == half &&
+                  part == std::vector<std::uint8_t>(expected.begin(), expected.begin() + half));
+            CHECK(!zlib_inflate(w.bytes, part, half));
         }
     }
 
